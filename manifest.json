@@ -1,0 +1,14 @@
+{
+  "layer": "module",
+  "name": "mochijitty",
+  "version": "0.1.0",
+  "description": "JIT owner for MochiBerry: tier policy, block slicing, codegen dispatch and the persistent .mbcd (MochiBerry Bytecode Cache Dictionary)",
+  "entry_point": "./script/index.js",
+  "status": "experimental",
+  "exports": ["compileSlice", "bakeBlocks", "registerSource", "exportCache", "loadCache", "lookupCache", "cachePath", "archName", "Tier"],
+  "build": {
+    "command": "make",
+    "engine": "E:/bcf/mochiberry/build_lead/mbjs.exe",
+    "selftest": "make test"
+  }
+}

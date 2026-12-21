@@ -1,0 +1,16 @@
+{
+  "name": "mochijitty",
+  "version": "0.1.0",
+  "description": "JIT owner for MochiBerry: slicing, tiers and the .mbcd dictionary",
+  "type": "module",
+  "main": "./script/index.js",
+  "exports": {
+    ".": "./script/index.js",
+    "./mbcd": "./script/mbcd.js",
+    "./manifest": "./manifest.json"
+  },
+  "bin": { "mochijitty": "./script/cli.js" },
+  "license": "MIT",
+  "private": false,
+  "dependencies": {}
+}

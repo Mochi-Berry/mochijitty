@@ -1,0 +1,12 @@
+# build output / caches
+bin/
+*.o
+*.exe
+*.dll
+*.so
+*.dylib
+*.mbcd
+mj-*.c
+mj_cache_test/
+ptr_cache/
+*.log
