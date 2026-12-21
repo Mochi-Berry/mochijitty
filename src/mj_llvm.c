@@ -87,7 +87,12 @@ static void orc_err_msg(char *err, size_t errsz)
 
 int mj_llvm_available(void)
 {
-    if (!dll_load("C:/Program Files/LLVM/bin/LLVM-C.dll", NULL, 0)) return 0;
+    static int cached = -1;
+    if (cached >= 0) return cached;
+    if (!dll_load("C:/Program Files/LLVM/bin/LLVM-C.dll", NULL, 0)) {
+        cached = 0;
+        return 0;
+    }
     int ok = have("LLVMOrcCreateLLJITBuilder") &&
              have("LLVMOrcCreateLLJIT") &&
              have("LLVMOrcLLJITLookup") &&
@@ -102,7 +107,8 @@ int mj_llvm_available(void)
              have("LLVMContextCreate") &&
              have("LLVMInitializeX86TargetInfo");
     dll_unload();
-    return ok ? 1 : 0;
+    cached = ok ? 1 : 0;
+    return cached;
 }
 
 void mj_llvm_shutdown(void)

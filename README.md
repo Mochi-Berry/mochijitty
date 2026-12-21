@@ -7,7 +7,7 @@ JIT owner, slice compiler and `.mbcd` dictionary for MochiBerry.
 | Tier | Value | Name | Storage |
 | ---- | ----: | ---- | ------- |
 | 0 | 0 | MochiLLI | internal (RAM: threaded interpreter + copy-and-patch) |
-| 1 | 2 | VectorJet(1) | internal (RAM, in-memory vector loop) |
+| 1 | 2 | VectorJet(1) | internal (RAM; affine blocks via LLVM ORC, C99 vector fallback) |
 | 1.5 | 3 | LLVM(1.5) | internal (RAM, LLVM ORC LLJIT) |
 | 2 | 4 | VectorJet(2) | external (.mbcd: LLVM-style vector policy payload) |
 | 3 | 6 | VectorJet(3) | external (.mbcd: vector + superblock slicing) |

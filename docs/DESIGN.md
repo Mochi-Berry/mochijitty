@@ -52,7 +52,7 @@ could not do.
 | Value | Tier | Name | Storage | Backend | When |
 | --- | --- | --- | --- | --- | --- |
 | 0 | 0 | MochiLLI | internal (RAM) | in-process threaded interpreter + copy-and-patch (`mj_tier0_run`) | portable baseline / fallback |
-| 2 | 1 | VectorJet(1) | internal (RAM) | gcc `-O3 -mavx2 -ftree-vectorize`, in-memory only | hot loop, vectorizable |
+| 2 | 1 | VectorJet(1) | internal (RAM) | LLVM ORC for affine blocks (fast startup), C99 vector fallback | hot loop, vectorizable |
 | 3 | 1.5 | LLVM(1.5) | internal (RAM) | **LLVM ORC LLJIT** in-process (`mj_llvm.c`) | hot block, mid-tier lowering |
 | 4 | 2 | VectorJet(2) | external (.mbcd) | LLVM-style vector policy -> DLL/SO payload | vectorizable hot block |
 | 6 | 3 | VectorJet(3) | external (.mbcd) | gcc `-O3 -mavx2 -ftree-vectorize -funroll-loops -ftree-slp-vectorize -fpeel-loops` | very hot loop / superblock |

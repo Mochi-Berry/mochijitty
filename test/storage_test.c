@@ -83,6 +83,22 @@ int main(void)
     if (!mj_llvm_available()) {
         printf("skip tier 1.5 LLVM not available on this host\n");
     } else {
+        static const char *AFF_SRC1 =
+            "function aff(n) { var s = 3; for (var i = 5; i <= n; i++) { s = s * 7 + i; } return s; }";
+        MjBlock *v1 = mj_compile_slice(e, AFF_SRC1, "aff", 1,
+                                       MJ_TIER_VECTORJET1, err, sizeof err);
+        CHECK(v1 != NULL, "tier 1 VectorJet(1) affine block uses in-process path");
+        if (v1) {
+            CHECK(strstr(v1->meta, "\"jit\":\"llvm-orc\"") != NULL,
+                  "tier 1 affine uses LLVM ORC (fast internal startup)");
+            CHECK(strstr(v1->meta, "\"storage\":\"internal\"") != NULL,
+                  "tier 1 affine metadata says storage=internal");
+            mj_block_free(v1);
+        }
+    }
+    if (!mj_llvm_available()) {
+        printf("skip tier 1.5 LLVM not available on this host\n");
+    } else {
         static const char *AFF_SRC =
             "function aff(n) { var s = 3; for (var i = 5; i <= n; i++) { s = s * 7 + i; } return s; }";
         b = mj_compile_slice(e, AFF_SRC, "aff", 1, MJ_TIER_MOCHILLVM, err,

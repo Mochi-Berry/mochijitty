@@ -2499,11 +2499,18 @@ int mbjs_turbo_whole_active(void)
 static const char *tj_fast_src;
 static int tj_fast_len;
 static int tj_fast_nparams;
-static TJWholeEntry *tj_fast_entry;   /* NULL when the last lookup missed */
+static int tj_fast_hard;               /* 1 when the cached miss is permanent */
+static TJWholeEntry *tj_fast_entry;    /* NULL when the last lookup missed */
 
-static TJWholeEntry *tj_whole_get(const char *src, int src_len, int nparams)
+/* Returns the cached entry, or NULL. *hard is set to 1 when the source is
+ * permanently outside the TurboJet subset (compile rejected or disabled by
+ * too many deopts) so callers can stop probing it; *hard stays 0 for
+ * temporary misses (table full, non-int args). */
+static TJWholeEntry *tj_whole_get(const char *src, int src_len, int nparams,
+                                  int *hard)
 {
     unsigned i;
+    if (hard) *hard = 0;
     /* Pointer identity of the bytecode's immutable source string, guarded by
      * length, param count and the first 4 bytes (a recycled allocation with
      * a different function almost never shares all of them). This keeps the
@@ -2512,14 +2519,27 @@ static TJWholeEntry *tj_whole_get(const char *src, int src_len, int nparams)
         nparams == tj_fast_nparams &&
         (src_len < 4 ||
          *(const uint32_t *)(const void *)src ==
-         *(const uint32_t *)(const void *)tj_fast_src))
+         *(const uint32_t *)(const void *)tj_fast_src)) {
+        if (hard) *hard = tj_fast_hard;
         return tj_fast_entry;
+    }
     i = tj_whole_hash(src, src_len) & (TJ_WHOLE_BUCKETS - 1);
     unsigned start = i;
     do {
         TJWholeEntry *e = &tj_whole_tab[i];
         if (e->state == 0) {
-            MBJSTurboProgram *p = mbjs_turbo_compile(src, "<whole>", NULL, 0);
+            char tjerr[192];
+            MBJSTurboProgram *p;
+            tjerr[0] = 0;
+            p = mbjs_turbo_compile(src, "<whole>", tjerr, sizeof tjerr);
+            if (getenv("MBJS_TJ_TRACE") != NULL) {
+                if (p == NULL)
+                    fprintf(stderr, "[turboj] reject: %s\n",
+                            tjerr[0] ? tjerr : "unsupported source");
+                else
+                    fprintf(stderr, "[turboj] compiled (%d params): %.48s\n",
+                            nparams, src);
+            }
             e->src = (char *)malloc((size_t)src_len + 1);
             if (e->src == NULL)
                 return NULL;
@@ -2533,6 +2553,8 @@ static TJWholeEntry *tj_whole_get(const char *src, int src_len, int nparams)
             tj_fast_len = src_len;
             tj_fast_nparams = nparams;
             tj_fast_entry = p ? e : NULL;
+            tj_fast_hard = p ? 0 : 1;
+            if (hard) *hard = p ? 0 : 1;
             return p ? e : NULL;
         }
         if (e->src_len == src_len && e->nparams == nparams &&
@@ -2542,6 +2564,8 @@ static TJWholeEntry *tj_whole_get(const char *src, int src_len, int nparams)
             tj_fast_len = src_len;
             tj_fast_nparams = nparams;
             tj_fast_entry = hit;
+            tj_fast_hard = e->state == 2 ? 1 : 0;
+            if (hard) *hard = tj_fast_hard;
             return hit;
         }
         i = (i + 1) & (TJ_WHOLE_BUCKETS - 1);
@@ -2556,18 +2580,21 @@ int mbjs_turbo_try_whole_call(MBJSContext *ctx, const char *source, int source_l
     TJWholeEntry *e;
     int64_t args[TJ_MAX_PARAMS];
     int64_t r;
-    int i;
+    int i, hard = 0;
 
     (void)this_val;
+    /* Return contract: 1 = ran natively, *out set; 2 = permanently outside
+     * the TurboJet subset (caller may stop probing this function); 0 =
+     * temporarily not usable (inactive, non-int args, deopt budget). */
     if (ctx == NULL || source == NULL || out == NULL)
         return 0;
     if (!mbjs_turbo_whole_active())
         return 0;
     if (nparams < 0 || nparams > TJ_MAX_PARAMS || argc < nparams)
         return 0;
-    e = tj_whole_get(source, source_len, nparams);
-    if (e == NULL || e->prog == NULL || e->prog->disabled)
-        return 0;
+    e = tj_whole_get(source, source_len, nparams, &hard);
+    if (e == NULL) return hard ? 2 : 0;
+    if (e->prog == NULL || e->prog->disabled) return 2;
     for (i = 0; i < nparams; i++) {
         if (MBJS_VALUE_GET_TAG(argv[i]) != MBJS_TAG_INT)
             return 0;
@@ -2576,6 +2603,9 @@ int mbjs_turbo_try_whole_call(MBJSContext *ctx, const char *source, int source_l
     r = tj_run_raw(e->prog, args);
     if (r == TJ_DEOPT_CONST) {
         e->prog->local_deopts++;
+        if (e->prog->local_deopts <= 3 && getenv("MBJS_TJ_TRACE") != NULL)
+            fprintf(stderr, "[turboj] deopt #%lu: %.48s\n",
+                    e->prog->local_deopts, source);
         if (e->prog->local_deopts > 64)
             e->prog->disabled = 1;
         return 0;

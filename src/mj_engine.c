@@ -399,8 +399,11 @@ void mj_tier0_select(int slot)
 static MjBlock *mj_llvm_run(MjEngine *e, const char *src, const char *name,
                             int block_id, int tier, char *err, size_t errsz)
 {
-    const char *tier_label = "tier 1.5 (LLVM)";
-    const char *policy_name = "llvm1";
+    const char *tier_label = (tier == MJ_TIER_VECTORJET1)
+                                  ? "tier 1 (VectorJet LLVM)"
+                                  : "tier 1.5 (LLVM)";
+    const char *policy_name = (tier == MJ_TIER_VECTORJET1)
+                                  ? "vectorjet1-llvm" : "llvm1";
     MjAffineLoop loop;
     char slice[8192];
     char names[MJ_FIELDS_MAX][MJ_FIELD_NAME];
@@ -520,6 +523,15 @@ MjBlock *mj_compile_slice(MjEngine *e, const char *src, const char *name,
     if (tier == MJ_TIER_MOCHILLI)
         return mj_tier0_run(e, src, name, block_id, err, errsz);
 
+    /* Tier 1 (VectorJet(1), INTERNAL): affine blocks use the in-process LLVM
+     * ORC JIT (host SIMD target, ~20 ms startup) so the internal tier keeps
+     * its startup budget instead of spawning gcc (~420 ms). Blocks outside
+     * the affine subset fall through to the C99 vector policy below. */
+    if (tier == MJ_TIER_VECTORJET1) {
+        MjBlock *vb = mj_llvm_run(e, src, name, block_id, (int)tier, NULL, 0);
+        if (vb) return vb;
+    }
+
     /* Tier 1.5 (LLVM, INTERNAL): JITs the block in-process via LLVM ORC
      * LLJIT in RAM. Handled before any cache lookup/export: internal tiers
      * are never persisted to .mbcd. */
@@ -528,12 +540,12 @@ MjBlock *mj_compile_slice(MjEngine *e, const char *src, const char *name,
 
     /* Tier 7 (MochiAuto) is policy, not a backend: pick the best concrete
      * tier this host can run (in-process LLVM 1.5 when available, else the
-     * external VectorJet 3) and record the resolved tier in the metadata. */
+     * external VectorJet 3) and record the resolved tier in the metadata.
+     * The LLVM path is attempted directly: calling mj_llvm_available() first
+     * loads and unloads libLLVM twice, which doubled Auto startup. */
     if (tier == MJ_TIER_AUTO) {
-        MjBlock *picked = NULL;
-        if (mj_llvm_available())
-            picked = mj_llvm_run(e, src, name, block_id, (int)MJ_TIER_MOCHILLVM,
-                                 NULL, 0);
+        MjBlock *picked = mj_llvm_run(e, src, name, block_id,
+                                      (int)MJ_TIER_MOCHILLVM, NULL, 0);
         if (!picked)
             picked = mj_compile_slice(e, src, name, block_id,
                                       MJ_TIER_VECTORJET3, err, errsz);
