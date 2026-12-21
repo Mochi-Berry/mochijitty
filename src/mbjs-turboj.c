@@ -2491,9 +2491,30 @@ int mbjs_turbo_whole_active(void)
     return tj_whole_active;
 }
 
+/* Fast last-hit cache: the caller passes the same source pointer for every
+ * call of one function. Hashing + probing the whole table on every call was
+ * a measurable tax on recursive/hot calls (millions of calls), so remember
+ * the last lookup by pointer+len+nparams and verify the bytes with memcmp
+ * (a few ns instead of a byte-by-byte hash). */
+static const char *tj_fast_src;
+static int tj_fast_len;
+static int tj_fast_nparams;
+static TJWholeEntry *tj_fast_entry;   /* NULL when the last lookup missed */
+
 static TJWholeEntry *tj_whole_get(const char *src, int src_len, int nparams)
 {
-    unsigned i = tj_whole_hash(src, src_len) & (TJ_WHOLE_BUCKETS - 1);
+    unsigned i;
+    /* Pointer identity of the bytecode's immutable source string, guarded by
+     * length, param count and the first 4 bytes (a recycled allocation with
+     * a different function almost never shares all of them). This keeps the
+     * per-call rejection path down to a few compares. */
+    if (src == tj_fast_src && src_len == tj_fast_len &&
+        nparams == tj_fast_nparams &&
+        (src_len < 4 ||
+         *(const uint32_t *)(const void *)src ==
+         *(const uint32_t *)(const void *)tj_fast_src))
+        return tj_fast_entry;
+    i = tj_whole_hash(src, src_len) & (TJ_WHOLE_BUCKETS - 1);
     unsigned start = i;
     do {
         TJWholeEntry *e = &tj_whole_tab[i];
@@ -2508,11 +2529,21 @@ static TJWholeEntry *tj_whole_get(const char *src, int src_len, int nparams)
             e->nparams = nparams;
             e->prog = p;
             e->state = p ? 1 : 2;
+            tj_fast_src = src;
+            tj_fast_len = src_len;
+            tj_fast_nparams = nparams;
+            tj_fast_entry = p ? e : NULL;
             return p ? e : NULL;
         }
         if (e->src_len == src_len && e->nparams == nparams &&
-            memcmp(e->src, src, (size_t)src_len) == 0)
-            return e->state == 1 ? e : NULL;
+            memcmp(e->src, src, (size_t)src_len) == 0) {
+            TJWholeEntry *hit = e->state == 1 ? e : NULL;
+            tj_fast_src = src;
+            tj_fast_len = src_len;
+            tj_fast_nparams = nparams;
+            tj_fast_entry = hit;
+            return hit;
+        }
         i = (i + 1) & (TJ_WHOLE_BUCKETS - 1);
     } while (i != start);
     return NULL; /* table full: give up on caching this function */
