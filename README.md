@@ -49,6 +49,18 @@ Requires MinGW gcc (Windows) or any C99 compiler with `dlopen`/`LoadLibrary`.
 
 The JS face is the same API: `import { compileSlice, exportCache } from 'mochijitty'`.
 
+
+### Cold compile speed: `MJ_CC=mcc`
+
+External tiers spawn the C compiler on a cache miss. The default compiler is gcc
+(`-O3`, best loop latency ~0.20 ms). Setting `MJ_CC` to mochicc `mcc.exe`
+compiles a slice in ~40-55 ms instead of ~460-680 ms (latency ~0.34 ms,
+warm dictionary load ~2 ms):
+
+```sh
+MJ_CC=E:/mochicc/mcc.exe ./bin/mochijitty_native bench --src app.js --block 1 --tier 6
+```
+
 ## Relationship to the engine
 
 `libmochiberry` keeps the interpreter and the Tier 0/1 bootstrap emitter

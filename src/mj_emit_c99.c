@@ -77,10 +77,35 @@ static int mj_run_cc(const char *cpath, const char *dllpath,
      * the plain -fPIC path. */
     char *argv[20];
     const char *cc = mj_cc_default();
+    const char *base = strrchr(cc, '/');
+    const char *bs = strrchr(cc, '\\');
     int is_clang = strstr(cc, "clang") != NULL;
+    int is_mcc;
     int n = 0;
     int i;
 
+    if (bs && (!base || bs > base)) base = bs;
+    base = base ? base + 1 : cc;
+    is_mcc = (strncmp(base, "mcc", 3) == 0);
+    if (is_mcc) {
+        /* mochicc's mcc driver: fast single-shot native backend (TCC core).
+         * It compiles a slice in ~100-150 ms instead of gcc's ~400-650 ms,
+         * which is the cold-start budget for the external tiers. Its flags
+         * are its own (-target/-ofmt/-O), not gcc's -shared/-fPIC. */
+        argv[n++] = (char *)cc;
+#if defined(_WIN32)
+        argv[n++] = "-target"; argv[n++] = "x86_64-windows";
+        argv[n++] = "-ofmt"; argv[n++] = "dll";
+#else
+        argv[n++] = "-target"; argv[n++] = "x86_64-linux";
+        argv[n++] = "-ofmt"; argv[n++] = "so";
+#endif
+        argv[n++] = "-O2";
+        argv[n++] = "-o";
+        argv[n++] = (char *)dllpath;
+        argv[n++] = (char *)cpath;
+        argv[n] = NULL;
+    } else {
     argv[n++] = (char *)cc;
     argv[n++] = (char *)(pol && pol->opt ? pol->opt : "-O3");
     for (i = 0; pol && i < pol->n_extra && i < 4; i++)
@@ -101,6 +126,7 @@ static int mj_run_cc(const char *cpath, const char *dllpath,
     argv[n++] = (char *)dllpath;
     argv[n++] = (char *)cpath;
     argv[n] = NULL;
+    }
 
     if (mj_spawn_capture(argv, logpath) == 0) {
         remove(logpath);
