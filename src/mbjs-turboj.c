@@ -94,6 +94,14 @@ struct MBJSTurboProgram {
     MBJSValue cached_fn;
     int has_cached;
     unsigned compile_us;
+
+    /* Global helper functions inlined at compile time. Their source text is
+     * re-checked on every top-level native call so reassigning the global
+     * falls back to the interpreter instead of running stale code. */
+    int ndeps;
+    char **dep_names;
+    char **dep_srcs;
+    int *dep_lens;
 };
 
 /* ------------------------------------------------------------------ */
@@ -188,6 +196,14 @@ typedef struct TJFixup {
     int label;
 } TJFixup;
 
+#define TJ_MAX_DEPS 16
+
+typedef struct TJDep {
+    char *name;
+    char *src;
+    int len;
+} TJDep;
+
 typedef struct TJComp {
     const char *src;
     const char *p;
@@ -206,6 +222,14 @@ typedef struct TJComp {
 
     int nparams;
     int nlocals;
+    int max_nlocals; /* high-water mark across inlined scopes */
+    int scope_base;  /* first local visible in the current function scope */
+    int inline_ret;  /* label for inlined `return`, or -1 */
+    const char *(*resolve_global)(void *opaque, const char *name,
+                                  int *out_len);
+    void *resolve_opaque;
+    TJDep deps[TJ_MAX_DEPS];
+    int ndeps;
     char locals[TJ_MAX_LOCALS][40];
 
     char self_name[40];
@@ -377,7 +401,7 @@ static int tj_number(TJComp *c, int64_t *out)
 static int tj_local_find(TJComp *c, const char *name)
 {
     int i;
-    for (i = 0; i < c->nlocals; i++) {
+    for (i = c->scope_base; i < c->nlocals; i++) {
         if (strcmp(c->locals[i], name) == 0)
             return i;
     }
@@ -394,7 +418,10 @@ static int tj_local_add(TJComp *c, const char *name)
         return -1;
     }
     snprintf(c->locals[c->nlocals], sizeof(c->locals[0]), "%s", name);
-    return c->nlocals++;
+    slot = c->nlocals++;
+    if (c->nlocals > c->max_nlocals)
+        c->max_nlocals = c->nlocals;
+    return slot;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1137,6 +1164,8 @@ static int tj_parse_call(TJComp *c)
 {
     int nargs = 0;
 
+    if (c->inline_ret >= 0)
+        return tj_fail(c, "recursive calls inside an inlined function are not supported");
     if (!tj_accept(c, "("))
         return tj_fail(c, "expected '(' after callee");
     if (!tj_accept(c, ")")) {
@@ -1172,6 +1201,175 @@ static int tj_parse_call(TJComp *c)
     tj_emit_jcc_label(c, 0x84, c->ldeopt); /* je deopt */
     tj_push_rax(c);
     c->depth++;
+    return 1;
+}
+
+/* Inline a call to a global helper function resolved by source text. The
+ * helper must be a pure side-effect-free function in the TJ subset with no
+ * nested calls; arguments and locals get fresh slots in the caller frame,
+ * `return` jumps to a local end label and the fall-through path deopts. */
+static int tj_parse_inline_call(TJComp *c, const char *name)
+{
+    int base = c->depth;
+    int nargs = 0, nparams = 0, i, ok = 0;
+    int wrapped = 0;
+    int ret_label;
+    char pnames[TJ_MAX_PARAMS][40];
+    char cname[40];
+    const char *csrc = NULL;
+    int clen = 0;
+    const char *save_p;
+    char save_self[40];
+    int save_scope, save_inline_ret, save_cond, save_nloops, save_nbrk;
+    int save_nlocals;
+
+    if (c->inline_ret >= 0)
+        return tj_fail(c, "nested inline calls are not supported");
+    if (!tj_accept(c, "("))
+        return tj_fail(c, "expected '(' after callee");
+    if (!tj_accept(c, ")")) {
+        for (;;) {
+            int saved = c->cond_ctx;
+            c->cond_ctx = 0;
+            if (!tj_parse_assign(c)) {
+                c->cond_ctx = saved;
+                return 0;
+            }
+            c->cond_ctx = saved;
+            nargs++;
+            if (nargs > TJ_MAX_PARAMS)
+                return tj_fail(c, "too many call arguments");
+            if (tj_accept(c, ","))
+                continue;
+            break;
+        }
+        if (!tj_accept(c, ")"))
+            return tj_fail(c, "expected ')' after arguments");
+    }
+    if (c->resolve_global == NULL)
+        return tj_fail(c, "calls to other functions are not supported");
+    csrc = c->resolve_global(c->resolve_opaque, name, &clen);
+    if (csrc == NULL || clen <= 0)
+        return tj_fail(c, "unknown function");
+
+    save_p = c->p;
+    save_scope = c->scope_base;
+    save_inline_ret = c->inline_ret;
+    save_cond = c->cond_ctx;
+    save_nloops = c->nloops;
+    save_nbrk = c->nbrk;
+    save_nlocals = c->nlocals;
+    memcpy(save_self, c->self_name, sizeof(save_self));
+
+    c->p = csrc;
+    c->cond_ctx = 0;
+    c->nloops = 0;
+    c->nbrk = 0;
+    c->scope_base = c->nlocals;
+    c->self_name[0] = '\0';
+    c->inline_ret = -1;
+
+    tj_ws(c);
+    if (tj_accept(c, "("))
+        wrapped = 1;
+    if (!tj_accept(c, "function"))
+        goto out;
+    tj_ws(c);
+    if (tj_isid0(*c->p)) {
+        if (!tj_ident(c, cname, sizeof(cname)))
+            goto out;
+    }
+    if (!tj_accept(c, "("))
+        goto out;
+    if (!tj_accept(c, ")")) {
+        for (;;) {
+            if (nparams >= TJ_MAX_PARAMS)
+                goto out;
+            if (!tj_ident(c, pnames[nparams], sizeof(pnames[nparams])))
+                goto out;
+            nparams++;
+            if (tj_accept(c, ","))
+                continue;
+            break;
+        }
+        if (!tj_accept(c, ")"))
+            goto out;
+    }
+    if (!tj_accept(c, "{"))
+        goto out;
+    if (nargs != nparams)
+        goto out;
+    {
+        int slots[TJ_MAX_PARAMS];
+        for (i = 0; i < nparams; i++) {
+            slots[i] = tj_local_add(c, pnames[i]);
+            if (slots[i] < 0)
+                goto out;
+        }
+        for (i = nargs - 1; i >= 0; i--) {
+            tj_pop_rax(c);
+            c->depth--;
+            tj_store_slot(c, slots[i]);
+        }
+    }
+    if (c->depth != base)
+        goto out;
+    ret_label = tj_label_new(c);
+    if (ret_label < 0)
+        goto out;
+    c->inline_ret = ret_label;
+    while (!tj_accept(c, "}")) {
+        if (!tj_stmt(c))
+            goto out;
+    }
+    if (wrapped && !tj_accept(c, ")"))
+        goto out;
+    tj_ws(c);
+    if (tj_accept(c, ";"))
+        tj_ws(c);
+    if (*c->p != '\0')
+        goto out;
+    /* Falling off the end returns undefined in JS, which is outside the
+     * integer subset: bail out to the interpreter. */
+    tj_emit_jmp_label(c, c->ldeopt);
+    tj_label_define(c, ret_label);
+    if (c->depth != base)
+        goto out;
+    tj_push_rax(c);
+    c->depth++;
+    if (c->ndeps >= TJ_MAX_DEPS)
+        goto out;
+    {
+        char *nm = (char *)malloc(strlen(name) + 1);
+        char *ss = (char *)malloc((size_t)clen + 1);
+        if (nm == NULL || ss == NULL) {
+            free(nm);
+            free(ss);
+            goto out;
+        }
+        strcpy(nm, name);
+        memcpy(ss, csrc, (size_t)clen);
+        ss[clen] = '\0';
+        c->deps[c->ndeps].name = nm;
+        c->deps[c->ndeps].src = ss;
+        c->deps[c->ndeps].len = clen;
+        c->ndeps++;
+    }
+    ok = 1;
+out:
+    c->p = save_p;
+    c->scope_base = save_scope;
+    c->inline_ret = save_inline_ret;
+    c->cond_ctx = save_cond;
+    c->nloops = save_nloops;
+    c->nbrk = save_nbrk;
+    c->nlocals = save_nlocals;
+    memcpy(c->self_name, save_self, sizeof(save_self));
+    if (!ok) {
+        if (!c->failed)
+            tj_fail(c, "invalid inline function");
+        return 0;
+    }
     return 1;
 }
 
@@ -1214,9 +1412,9 @@ static int tj_parse_primary(TJComp *c, int *lv_slot)
             return tj_parse_call(c);
         }
         if (tj_tok(c, "(")) {
-            if (c->self_name[0] == '\0' || strcmp(name, c->self_name) != 0)
-                return tj_fail(c, "calls to other functions are not supported");
-            return tj_parse_call(c);
+            if (c->self_name[0] != '\0' && strcmp(name, c->self_name) == 0)
+                return tj_parse_call(c);
+            return tj_parse_inline_call(c, name);
         }
         slot = tj_local_find(c, name);
         if (slot < 0)
@@ -1890,7 +2088,10 @@ static int tj_stmt(TJComp *c)
             return tj_fail(c, "inconsistent return expression");
         tj_pop_rax(c);
         c->depth = base;
-        tj_emit_jmp_label(c, c->lret);
+        if (c->inline_ret >= 0)
+            tj_emit_jmp_label(c, c->inline_ret);
+        else
+            tj_emit_jmp_label(c, c->lret);
         return 1;
     }
     if (tj_accept(c, "if")) {
@@ -2371,7 +2572,7 @@ static int tj_finalize(TJComp *c)
      * then the classic pop rbp / ret. */
     tj_label_define(c, c->lret);
     {
-        int k = c->nlocals < TJ_NREG_LOCALS ? c->nlocals : TJ_NREG_LOCALS;
+        int k = c->max_nlocals < TJ_NREG_LOCALS ? c->max_nlocals : TJ_NREG_LOCALS;
         int i, nstack, frame;
 
         /* lea rsp, [rbp - 8*k] */
@@ -2406,8 +2607,8 @@ static int tj_finalize(TJComp *c)
 
         /* Frame size: stack locals beyond the 4 register slots, padded so
          * rsp stays 16-byte aligned at call sites on both ABIs. */
-        nstack = c->nlocals > TJ_NREG_LOCALS
-                     ? c->nlocals - TJ_NREG_LOCALS
+        nstack = c->max_nlocals > TJ_NREG_LOCALS
+                     ? c->max_nlocals - TJ_NREG_LOCALS
                      : 0;
         frame = (int)tj_align16((size_t)nstack * 8);
         if ((frame & 8) != ((k * 8) & 8))
@@ -2486,8 +2687,20 @@ static void tj_emit_trampoline(TJComp *c, unsigned char *dst,
 #endif
 }
 
-MBJSTurboProgram *mbjs_turbo_compile(const char *source, const char *name,
-                                      char *err, size_t err_size)
+static void tj_free_comp(TJComp *c)
+{
+    int i;
+    for (i = 0; i < c->ndeps; i++) {
+        free(c->deps[i].name);
+        free(c->deps[i].src);
+    }
+    free(c);
+}
+
+static MBJSTurboProgram *tj_compile_internal(const char *source, const char *name,
+                                             char *err, size_t err_size,
+                                             const char *(*resolve)(void *, const char *, int *),
+                                             void *resolve_opaque)
 {
     TJComp *c;
     MBJSTurboProgram *prog;
@@ -2516,6 +2729,9 @@ MBJSTurboProgram *mbjs_turbo_compile(const char *source, const char *name,
     c->src = source;
     c->p = source;
     c->depth = 0;
+    c->inline_ret = -1;
+    c->resolve_global = resolve;
+    c->resolve_opaque = resolve_opaque;
     c->lret = tj_label_new(c);
     c->ldeopt = tj_label_new(c);
 
@@ -2524,7 +2740,7 @@ MBJSTurboProgram *mbjs_turbo_compile(const char *source, const char *name,
             snprintf(err, err_size, "%s",
                      c->err[0] ? c->err : "turboj: unsupported source");
         free(c->code.p);
-        free(c);
+        tj_free_comp(c);
         return NULL;
     }
 
@@ -2544,7 +2760,7 @@ MBJSTurboProgram *mbjs_turbo_compile(const char *source, const char *name,
         if (err != NULL && err_size > 0)
             snprintf(err, err_size, "turboj: cannot allocate executable memory");
         free(c->code.p);
-        free(c);
+        tj_free_comp(c);
         return NULL;
     }
 
@@ -2552,7 +2768,7 @@ MBJSTurboProgram *mbjs_turbo_compile(const char *source, const char *name,
     if (prog == NULL) {
         tj_exec_free(mem, total);
         free(c->code.p);
-        free(c);
+        tj_free_comp(c);
         if (err != NULL && err_size > 0)
             snprintf(err, err_size, "turboj: out of memory");
         return NULL;
@@ -2569,10 +2785,33 @@ MBJSTurboProgram *mbjs_turbo_compile(const char *source, const char *name,
     if (prog->source == NULL || prog->name == NULL) {
         mbjs_turbo_free(prog);
         free(c->code.p);
-        free(c);
+        tj_free_comp(c);
         if (err != NULL && err_size > 0)
             snprintf(err, err_size, "turboj: out of memory");
         return NULL;
+    }
+    if (c->ndeps > 0) {
+        int di;
+        prog->dep_names = (char **)calloc((size_t)c->ndeps, sizeof(char *));
+        prog->dep_srcs = (char **)calloc((size_t)c->ndeps, sizeof(char *));
+        prog->dep_lens = (int *)calloc((size_t)c->ndeps, sizeof(int));
+        if (prog->dep_names == NULL || prog->dep_srcs == NULL ||
+            prog->dep_lens == NULL) {
+            mbjs_turbo_free(prog);
+            free(c->code.p);
+            tj_free_comp(c);
+            if (err != NULL && err_size > 0)
+                snprintf(err, err_size, "turboj: out of memory");
+            return NULL;
+        }
+        prog->ndeps = c->ndeps;
+        for (di = 0; di < c->ndeps; di++) {
+            prog->dep_names[di] = c->deps[di].name;
+            prog->dep_srcs[di] = c->deps[di].src;
+            prog->dep_lens[di] = c->deps[di].len;
+            c->deps[di].name = NULL;
+            c->deps[di].src = NULL;
+        }
     }
     tj_emit_trampoline(c, (unsigned char *)prog->entry, prog);
     if (c->nselfcalls > 0) {
@@ -2595,8 +2834,14 @@ MBJSTurboProgram *mbjs_turbo_compile(const char *source, const char *name,
     }
 
     free(c->code.p);
-    free(c);
+    tj_free_comp(c);
     return prog;
+}
+
+MBJSTurboProgram *mbjs_turbo_compile(const char *source, const char *name,
+                                      char *err, size_t err_size)
+{
+    return tj_compile_internal(source, name, err, err_size, NULL, NULL);
 }
 
 int mbjs_turbo_available(void)
@@ -2762,6 +3007,16 @@ void mbjs_turbo_free(MBJSTurboProgram *prog)
         tj_exec_free(prog->mem, prog->mem_size);
     free(prog->source);
     free(prog->name);
+    {
+        int i;
+        for (i = 0; i < prog->ndeps; i++) {
+            free(prog->dep_names[i]);
+            free(prog->dep_srcs[i]);
+        }
+        free(prog->dep_names);
+        free(prog->dep_srcs);
+        free(prog->dep_lens);
+    }
     free(prog);
 }
 
@@ -2829,7 +3084,9 @@ static TJWholeEntry *tj_fast_entry;    /* NULL when the last lookup missed */
  * too many deopts) so callers can stop probing it; *hard stays 0 for
  * temporary misses (table full, non-int args). */
 static TJWholeEntry *tj_whole_get(const char *src, int src_len, int nparams,
-                                  int *hard)
+                                  int *hard,
+                                  const char *(*resolve)(void *, const char *, int *),
+                                  void *resolve_opaque)
 {
     unsigned i;
     if (hard) *hard = 0;
@@ -2853,7 +3110,8 @@ static TJWholeEntry *tj_whole_get(const char *src, int src_len, int nparams,
             char tjerr[192];
             MBJSTurboProgram *p;
             tjerr[0] = 0;
-            p = mbjs_turbo_compile(src, "<whole>", tjerr, sizeof tjerr);
+            p = tj_compile_internal(src, "<whole>", tjerr, sizeof tjerr,
+                                    resolve, resolve_opaque);
             if (getenv("MBJS_TJ_TRACE") != NULL) {
                 if (p == NULL)
                     fprintf(stderr, "[turboj] reject: %s\n",
@@ -2911,6 +3169,17 @@ int mbjs_turbo_run_prog(MBJSContext *ctx, void *prog_ptr, int argc,
         return 0;
     if (p->disabled)
         return 2;
+    if (p->ndeps > 0) {
+        int di;
+        for (di = 0; di < p->ndeps; di++) {
+            int len = 0;
+            const char *cur = mbjs_turbo_resolve_global_source(
+                ctx, p->dep_names[di], &len);
+            if (cur == NULL || len != p->dep_lens[di] ||
+                memcmp(cur, p->dep_srcs[di], (size_t)len) != 0)
+                return 0;
+        }
+    }
     nparams = p->nparams;
     if (nparams < 0 || nparams > TJ_MAX_PARAMS || argc < nparams)
         return 0;
@@ -2932,6 +3201,13 @@ int mbjs_turbo_run_prog(MBJSContext *ctx, void *prog_ptr, int argc,
     }
     *out = MBJS_NewInt64(ctx, r);
     return 1;
+}
+
+static const char *tj_resolve_global_cb(void *opaque, const char *name,
+                                        int *out_len)
+{
+    return mbjs_turbo_resolve_global_source((MBJSContext *)opaque, name,
+                                            out_len);
 }
 
 int mbjs_turbo_try_whole_call(MBJSContext *ctx, const char *source, int source_len,
@@ -2958,7 +3234,8 @@ int mbjs_turbo_try_whole_call(MBJSContext *ctx, const char *source, int source_l
     }
     if (nparams < 0 || nparams > TJ_MAX_PARAMS || argc < nparams)
         return 0;
-    e = tj_whole_get(source, source_len, nparams, &hard);
+    e = tj_whole_get(source, source_len, nparams, &hard,
+                     tj_resolve_global_cb, ctx);
     if (e == NULL) return hard ? 2 : 0;
     if (e->prog == NULL || e->prog->disabled) return 2;
     if (out_prog != NULL)
