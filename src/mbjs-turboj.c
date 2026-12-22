@@ -884,6 +884,69 @@ static void tj_shr_eax_cl(TJComp *c)
     tj_emit8(&c->code, 0xE8);
 }
 
+static void tj_to_i32(TJComp *c)
+{
+    tj_emit8(&c->code, 0x48);
+    tj_emit8(&c->code, 0x63);
+    tj_emit8(&c->code, 0xC0); /* movsxd rax, eax */
+}
+
+/* lhs (rax) <op> compile-time int32 constant; leaves int32/uint32 result
+ * sign-extended as needed, always inside the safe integer range. */
+static void tj_bitop_imm(TJComp *c, char op, int64_t imm)
+{
+    uint32_t u = (uint32_t)(uint64_t)imm;
+    switch (op) {
+    case 'L':
+        tj_emit8(&c->code, 0xC1); tj_emit8(&c->code, 0xE0);
+        tj_emit8(&c->code, u & 31u); tj_to_i32(c);
+        break;
+    case 'R':
+        tj_emit8(&c->code, 0xC1); tj_emit8(&c->code, 0xF8);
+        tj_emit8(&c->code, u & 31u); tj_to_i32(c);
+        break;
+    case 'U':
+        tj_emit8(&c->code, 0xC1); tj_emit8(&c->code, 0xE8);
+        tj_emit8(&c->code, u & 31u); /* zero-extends to positive uint32 */
+        break;
+    case '&':
+        if (u == 0xffffffffu) {
+            tj_to_i32(c);
+        } else if (u == 0) {
+            tj_emit8(&c->code, 0x31); tj_emit8(&c->code, 0xC0); /* xor eax,eax */
+        } else {
+            tj_emit8(&c->code, 0x25); tj_emit32(&c->code, u); /* and eax,imm32 */
+            tj_to_i32(c);
+        }
+        break;
+    case '|':
+        if (u == 0) {
+            tj_to_i32(c);
+        } else if (u == 0xffffffffu) {
+            tj_emit8(&c->code, 0x48); tj_emit8(&c->code, 0xC7);
+            tj_emit8(&c->code, 0xC0); tj_emit32(&c->code, 0xffffffffu);
+        } else {
+            tj_emit8(&c->code, 0x0D); tj_emit32(&c->code, u); /* or eax,imm32 */
+            tj_to_i32(c);
+        }
+        break;
+    case '^':
+        if (u == 0) {
+            tj_to_i32(c);
+        } else if (u == 0xffffffffu) {
+            tj_emit8(&c->code, 0xF7); tj_emit8(&c->code, 0xD0); /* not eax */
+            tj_to_i32(c);
+        } else {
+            tj_emit8(&c->code, 0x35); tj_emit32(&c->code, u); /* xor eax,imm32 */
+            tj_to_i32(c);
+        }
+        break;
+    default:
+        tj_fail(c, "internal: bad immediate bitwise op");
+        break;
+    }
+}
+
 static void tj_mov_reg_reg(TJComp *c, int dst, int src)
 {
     unsigned rex = 0x48;
@@ -1644,6 +1707,17 @@ static int tj_parse_shift(TJComp *c)
         } else {
             break;
         }
+        {
+            int64_t imm;
+            if (tj_number_ahead_plain(c, &imm)) {
+                tj_pop_rax(c);
+                c->depth--;
+                tj_bitop_imm(c, op, imm);
+                tj_push_rax(c);
+                c->depth++;
+                continue;
+            }
+        }
         if (!tj_parse_add(c))
             return 0;
         tj_binop(c, op);
@@ -1723,6 +1797,17 @@ static int tj_parse_bitand(TJComp *c)
             c->p++;
         else
             break;
+        {
+            int64_t imm;
+            if (tj_number_ahead_plain(c, &imm)) {
+                tj_pop_rax(c);
+                c->depth--;
+                tj_bitop_imm(c, '&', imm);
+                tj_push_rax(c);
+                c->depth++;
+                continue;
+            }
+        }
         if (!tj_parse_eq(c))
             return 0;
         tj_binop(c, '&');
@@ -1742,6 +1827,17 @@ static int tj_parse_bitxor(TJComp *c)
             c->p++;
         else
             break;
+        {
+            int64_t imm;
+            if (tj_number_ahead_plain(c, &imm)) {
+                tj_pop_rax(c);
+                c->depth--;
+                tj_bitop_imm(c, '^', imm);
+                tj_push_rax(c);
+                c->depth++;
+                continue;
+            }
+        }
         if (!tj_parse_bitand(c))
             return 0;
         tj_binop(c, '^');
@@ -1761,6 +1857,17 @@ static int tj_parse_bitor(TJComp *c)
             c->p++;
         else
             break;
+        {
+            int64_t imm;
+            if (tj_number_ahead_plain(c, &imm)) {
+                tj_pop_rax(c);
+                c->depth--;
+                tj_bitop_imm(c, '|', imm);
+                tj_push_rax(c);
+                c->depth++;
+                continue;
+            }
+        }
         if (!tj_parse_bitxor(c))
             return 0;
         tj_binop(c, '|');
