@@ -81,6 +81,9 @@ struct MBJSTurboProgram {
     unsigned long *calls_stat; /* optional counters owned by the JIT      */
     unsigned long *deopt_stat;
     unsigned long *interp_stat;
+    /* Lowest rsp a native self-recursive chain may reach; armed by the C
+     * caller before every top-level invocation. */
+    uint64_t stack_floor;
     unsigned long local_calls;
     unsigned long local_deopts;
     int disabled;              /* too many bailouts: stop entering raw   */
@@ -100,6 +103,10 @@ typedef struct TJCode {
     size_t len;
     size_t cap;
     int oom;
+    /* A lazy `push rax` that has not been written yet: if the very next
+     * operation pops it back (or moves it into an ABI register), the push and
+     * pop cancel and no stack traffic is emitted at all. */
+    int pending_push;
 } TJCode;
 
 static void tj_code_need(TJCode *b, size_t n)
@@ -121,13 +128,27 @@ static void tj_code_need(TJCode *b, size_t n)
     }
 }
 
-static size_t tj_emit8(TJCode *b, unsigned v)
+static size_t tj_raw8(TJCode *b, unsigned v)
 {
     tj_code_need(b, 1);
     if (b->oom)
         return b->len;
     b->p[b->len] = (unsigned char)(v & 0xff);
     return b->len++;
+}
+
+static void tj_flush_push(TJCode *b)
+{
+    if (b->pending_push) {
+        b->pending_push = 0;
+        tj_raw8(b, 0x50); /* push rax */
+    }
+}
+
+static size_t tj_emit8(TJCode *b, unsigned v)
+{
+    tj_flush_push(b);
+    return tj_raw8(b, v);
 }
 
 static void tj_emit32(TJCode *b, uint32_t v)
@@ -193,6 +214,10 @@ typedef struct TJComp {
     int nfix;
     size_t selfcalls[TJ_MAX_SELFCALLS];
     int nselfcalls;
+    /* Positions of the imm64 stack-floor pointer inside the code; patched
+     * once the program struct address is known. */
+    size_t stack_checks[TJ_MAX_SELFCALLS];
+    int nstack_checks;
 
     /* Active loop nesting for break/continue. Each entry records the label to
      * jump to for `break` (after the loop) and for `continue` (the update /
@@ -213,6 +238,11 @@ typedef struct TJComp {
 
     size_t frame_patch;
     int frame_size;
+
+    /* Prologue pushes for the four register-mapped local slots; unused ones
+     * are patched to NOPs at finalize once the real local count is known. */
+    size_t pro_push_pos[4];
+    int pro_push_size[4];
 
     int lret;
     int ldeopt;
@@ -401,6 +431,7 @@ static void tj_label_define(TJComp *c, int id)
     int i;
     if (id < 0 || id >= c->nlabels)
         return;
+    tj_flush_push(&c->code);
     c->labels[id] = c->code.len;
     for (i = 0; i < c->nfix; i++) {
         if (c->fixes[i].label == id) {
@@ -453,10 +484,22 @@ enum {
     TJ_RAX = 0,
     TJ_RCX = 1,
     TJ_RDX = 2,
+    TJ_RBX = 3,
     TJ_RSI = 6,
     TJ_RDI = 7,
     TJ_R8 = 8,
-    TJ_R9 = 9
+    TJ_R9 = 9,
+    TJ_R12 = 12,
+    TJ_R13 = 13,
+    TJ_R14 = 14
+};
+
+/* First four locals live in callee-saved registers on both SysV and Windows
+ * x64, so recursive calls preserve them for free. Further locals stay on the
+ * stack with the same rbp-relative layout as before. */
+#define TJ_NREG_LOCALS 4
+static const int tj_reg_locals[TJ_NREG_LOCALS] = {
+    TJ_RBX, TJ_R12, TJ_R13, TJ_R14
 };
 
 static void tj_mov_rax_imm64(TJComp *c, int64_t v)
@@ -525,17 +568,57 @@ static void tj_sub_rax_imm64(TJComp *c, int64_t v)
     }
 }
 
-static void tj_push_rax(TJComp *c) { tj_emit8(&c->code, 0x50); }
-static void tj_pop_rax(TJComp *c) { tj_emit8(&c->code, 0x58); }
-static void tj_pop_rcx(TJComp *c) { tj_emit8(&c->code, 0x59); }
+static void tj_push_rax(TJComp *c)
+{
+    if (c->code.pending_push) {
+        c->code.pending_push = 0;
+        tj_raw8(&c->code, 0x50);
+    }
+    c->code.pending_push = 1;
+}
+
+static void tj_pop_rax(TJComp *c)
+{
+    if (c->code.pending_push) {
+        c->code.pending_push = 0;
+        return;
+    }
+    tj_raw8(&c->code, 0x58);
+}
+
+static void tj_pop_rcx(TJComp *c)
+{
+    if (c->code.pending_push) {
+        c->code.pending_push = 0;
+        /* mov rcx, rax */
+        tj_raw8(&c->code, 0x48);
+        tj_raw8(&c->code, 0x89);
+        tj_raw8(&c->code, 0xC1);
+        return;
+    }
+    tj_raw8(&c->code, 0x59);
+}
+
+static void tj_mov_reg_rax(TJComp *c, int reg)
+{
+    unsigned rex = 0x48 | ((reg >= 8) ? 0x01 : 0); /* REX.W (+ B) */
+    tj_raw8(&c->code, rex);
+    tj_raw8(&c->code, 0x89);
+    tj_raw8(&c->code, 0xC0 | (reg & 7));
+}
 
 static void tj_pop_reg(TJComp *c, int reg)
 {
+    if (c->code.pending_push) {
+        c->code.pending_push = 0;
+        tj_mov_reg_rax(c, reg);
+        return;
+    }
     if (reg >= 8) {
-        tj_emit8(&c->code, 0x41);
-        tj_emit8(&c->code, 0x58 + (reg & 7));
+        tj_raw8(&c->code, 0x41);
+        tj_raw8(&c->code, 0x58 + (reg & 7));
     } else {
-        tj_emit8(&c->code, 0x58 + reg);
+        tj_raw8(&c->code, 0x58 + reg);
     }
 }
 
@@ -642,6 +725,23 @@ static void tj_cmp_rax_rcx(TJComp *c)
     tj_emit8(&c->code, 0x48);
     tj_emit8(&c->code, 0x39);
     tj_emit8(&c->code, 0xC8);
+}
+
+static void tj_cmp_rax_imm64(TJComp *c, int64_t v)
+{
+    if (v >= -128 && v <= 127) {
+        tj_emit8(&c->code, 0x48);
+        tj_emit8(&c->code, 0x83);
+        tj_emit8(&c->code, 0xF8);
+        tj_emit8(&c->code, (unsigned char)v);
+    } else if (v >= -2147483648LL && v <= 2147483647LL) {
+        tj_emit8(&c->code, 0x48);
+        tj_emit8(&c->code, 0x3D);
+        tj_emit32(&c->code, (uint32_t)(int32_t)v);
+    } else {
+        tj_mov_rcx_imm64(c, v);
+        tj_cmp_rax_rcx(c);
+    }
 }
 
 static void tj_cmp_rcx_imm8(TJComp *c, unsigned v)
@@ -759,32 +859,70 @@ static void tj_shr_eax_cl(TJComp *c)
     tj_emit8(&c->code, 0xE8);
 }
 
+static void tj_mov_reg_reg(TJComp *c, int dst, int src)
+{
+    unsigned rex = 0x48;
+    if (src >= 8)
+        rex |= 0x04; /* REX.R: source in ModRM.reg */
+    if (dst >= 8)
+        rex |= 0x01; /* REX.B: destination in ModRM.rm */
+    tj_emit8(&c->code, rex);
+    tj_emit8(&c->code, 0x89);
+    tj_emit8(&c->code, 0xC0 | ((src & 7) << 3) | (dst & 7));
+}
+
 static void tj_store_slot(TJComp *c, int slot)
 {
-    int32_t disp = -(int32_t)(8 * (slot + 1));
-    tj_emit8(&c->code, 0x48);
-    tj_emit8(&c->code, 0x89);
-    tj_emit8(&c->code, 0x85);
-    tj_emit32(&c->code, (uint32_t)disp);
+    if (slot < TJ_NREG_LOCALS) {
+        int reg = tj_reg_locals[slot];
+        unsigned rex = 0x48 | (reg >= 8 ? 0x01 : 0);
+        tj_emit8(&c->code, rex);
+        tj_emit8(&c->code, 0x89);
+        tj_emit8(&c->code, 0xC0 | (reg & 7)); /* mov reg, rax */
+        return;
+    }
+    {
+        int32_t disp = -(int32_t)(8 * (slot + 1));
+        tj_emit8(&c->code, 0x48);
+        tj_emit8(&c->code, 0x89);
+        tj_emit8(&c->code, 0x85);
+        tj_emit32(&c->code, (uint32_t)disp);
+    }
 }
 
 static void tj_load_slot(TJComp *c, int slot)
 {
-    int32_t disp = -(int32_t)(8 * (slot + 1));
-    tj_emit8(&c->code, 0x48);
-    tj_emit8(&c->code, 0x8B);
-    tj_emit8(&c->code, 0x85);
-    tj_emit32(&c->code, (uint32_t)disp);
+    if (slot < TJ_NREG_LOCALS) {
+        int reg = tj_reg_locals[slot];
+        unsigned rex = 0x48 | (reg >= 8 ? 0x01 : 0);
+        tj_emit8(&c->code, rex);
+        tj_emit8(&c->code, 0x8B);
+        tj_emit8(&c->code, 0xC0 | (reg & 7)); /* mov rax, reg */
+        return;
+    }
+    {
+        int32_t disp = -(int32_t)(8 * (slot + 1));
+        tj_emit8(&c->code, 0x48);
+        tj_emit8(&c->code, 0x8B);
+        tj_emit8(&c->code, 0x85);
+        tj_emit32(&c->code, (uint32_t)disp);
+    }
 }
 
 static void tj_store_param_reg(TJComp *c, int slot, int reg)
 {
-    int32_t disp = -(int32_t)(8 * (slot + 1));
-    unsigned modrm = 0x85u | ((unsigned)(reg & 7) << 3);
-    tj_emit8(&c->code, reg >= 8 ? 0x4C : 0x48);
-    tj_emit8(&c->code, 0x89);
-    tj_emit8(&c->code, modrm);
-    tj_emit32(&c->code, (uint32_t)disp);
+    if (slot < TJ_NREG_LOCALS) {
+        tj_mov_reg_reg(c, tj_reg_locals[slot], reg);
+        return;
+    }
+    {
+        int32_t disp = -(int32_t)(8 * (slot + 1));
+        unsigned modrm = 0x85u | ((unsigned)(reg & 7) << 3);
+        tj_emit8(&c->code, reg >= 8 ? 0x4C : 0x48);
+        tj_emit8(&c->code, 0x89);
+        tj_emit8(&c->code, modrm);
+        tj_emit32(&c->code, (uint32_t)disp);
+    }
 }
 
 static void tj_sub_rsp8(TJComp *c)
@@ -854,12 +992,13 @@ static void tj_binop(TJComp *c, char op)
     switch (op) {
     case '+':
         tj_add_rax_rcx(c);
-        tj_emit_overflow_check(c);
+        /* Operands are kept inside the safe-integer range by construction,
+         * so an add/sub cannot wrap 64 bits: the range check alone catches
+         * every non-exact result and saves the `jo` branch per operation. */
         tj_emit_safe_range_check(c);
         break;
     case '-':
         tj_sub_rax_rcx(c);
-        tj_emit_overflow_check(c);
         tj_emit_safe_range_check(c);
         break;
     case '*':
@@ -940,6 +1079,21 @@ static void tj_emit_call_self(TJComp *c)
 {
     int pad = (c->depth & 1) != 0;
     size_t pos;
+
+    /* Native recursion guard: if rsp dropped below prog->stack_floor, bail
+     * out before the recursive call. The sentinel propagates back through
+     * the callers' return checks to the interpreter, which then enforces
+     * the engine stack limit and throws RangeError when appropriate. */
+    if (c->nstack_checks < TJ_MAX_SELFCALLS) {
+        c->stack_checks[c->nstack_checks++] = c->code.len + 2;
+        tj_emit8(&c->code, 0x48);
+        tj_emit8(&c->code, 0xB8); /* mov rax, &prog->stack_floor */
+        tj_emit64(&c->code, 0);
+        tj_emit8(&c->code, 0x48);
+        tj_emit8(&c->code, 0x3B);
+        tj_emit8(&c->code, 0x20); /* cmp rsp, [rax] */
+        tj_emit_jcc_label(c, 0x82, c->ldeopt); /* jb deopt */
+    }
 
     if (pad)
         tj_sub_rsp8(c);
@@ -1108,7 +1262,6 @@ static int tj_parse_postfix(TJComp *c)
             tj_add_rax_imm8(c, 1);
         else
             tj_sub_rax_imm8(c, 1);
-        tj_emit_overflow_check(c);
         tj_emit_safe_range_check(c);
         tj_store_slot(c, slot);
         tj_mov_rax_rcx(c);
@@ -1162,7 +1315,6 @@ static int tj_parse_unary(TJComp *c)
             tj_add_rax_imm8(c, 1);
         else
             tj_sub_rax_imm8(c, 1);
-        tj_emit_overflow_check(c);
         tj_emit_safe_range_check(c);
         tj_store_slot(c, slot);
         tj_push_rax(c);
@@ -1175,7 +1327,6 @@ static int tj_parse_unary(TJComp *c)
         tj_pop_rax(c);
         c->depth--;
         tj_neg_rax(c);
-        tj_emit_overflow_check(c);
         tj_emit_safe_range_check(c);
         tj_push_rax(c);
         c->depth++;
@@ -1267,7 +1418,6 @@ static int tj_parse_add(TJComp *c)
                 c->depth--;
                 if (op == '+') tj_add_rax_imm64(c, imm);
                 else tj_sub_rax_imm64(c, imm);
-                tj_emit_overflow_check(c);
                 tj_emit_safe_range_check(c);
                 tj_push_rax(c);
                 c->depth++;
@@ -1337,8 +1487,7 @@ static int tj_parse_rel(TJComp *c)
             if (tj_number_ahead_plain(c, &imm)) {
                 tj_pop_rax(c);
                 c->depth--;
-                tj_mov_rcx_imm64(c, imm);
-                tj_cmp_rax_rcx(c);
+                tj_cmp_rax_imm64(c, imm);
                 tj_setcc_al(c, cc);
                 tj_push_rax(c);
                 c->depth++;
@@ -2111,11 +2260,26 @@ static size_t tj_align16(size_t n)
 
 static void tj_emit_prologue(TJComp *c)
 {
-    /* push rbp; mov rbp, rsp; sub rsp, <frame> */
+    /* push rbp; mov rbp, rsp; push rbx/r12/r13/r14; sub rsp, <frame> */
     tj_emit8(&c->code, 0x55);
     tj_emit8(&c->code, 0x48);
     tj_emit8(&c->code, 0x89);
     tj_emit8(&c->code, 0xE5);
+    c->pro_push_pos[0] = c->code.len;
+    tj_emit8(&c->code, 0x53); /* push rbx */
+    c->pro_push_size[0] = 1;
+    c->pro_push_pos[1] = c->code.len;
+    tj_emit8(&c->code, 0x41);
+    tj_emit8(&c->code, 0x54); /* push r12 */
+    c->pro_push_size[1] = 2;
+    c->pro_push_pos[2] = c->code.len;
+    tj_emit8(&c->code, 0x41);
+    tj_emit8(&c->code, 0x55); /* push r13 */
+    c->pro_push_size[2] = 2;
+    c->pro_push_pos[3] = c->code.len;
+    tj_emit8(&c->code, 0x41);
+    tj_emit8(&c->code, 0x56); /* push r14 */
+    c->pro_push_size[3] = 2;
     tj_emit8(&c->code, 0x48);
     tj_emit8(&c->code, 0x81);
     tj_emit8(&c->code, 0xEC);
@@ -2211,20 +2375,54 @@ static int tj_finalize(TJComp *c)
     tj_label_define(c, c->ldeopt);
     tj_mov_rax_imm64(c, TJ_DEOPT_CONST);
 
-    /* epilogue */
+    /* epilogue: restore rsp over the frame, pop the used saved registers,
+     * then the classic pop rbp / ret. */
     tj_label_define(c, c->lret);
-    tj_emit8(&c->code, 0x48);
-    tj_emit8(&c->code, 0x89);
-    tj_emit8(&c->code, 0xEC); /* mov rsp, rbp */
-    tj_emit8(&c->code, 0x5D); /* pop rbp */
-    tj_emit8(&c->code, 0xC3); /* ret */
+    {
+        int k = c->nlocals < TJ_NREG_LOCALS ? c->nlocals : TJ_NREG_LOCALS;
+        int i, nstack, frame;
 
-    if (c->code.oom)
-        return tj_fail(c, "out of memory emitting code");
+        /* lea rsp, [rbp - 8*k] */
+        tj_emit8(&c->code, 0x48);
+        tj_emit8(&c->code, 0x8D);
+        tj_emit8(&c->code, 0x65);
+        tj_emit8(&c->code, (unsigned char)(-8 * k));
+        for (i = k - 1; i >= 0; i--) {
+            int reg = tj_reg_locals[i];
+            if (reg >= 8) {
+                tj_emit8(&c->code, 0x41);
+                tj_emit8(&c->code, 0x58 + (reg & 7));
+            } else {
+                tj_emit8(&c->code, 0x58 + reg);
+            }
+        }
+        tj_emit8(&c->code, 0x5D); /* pop rbp */
+        tj_emit8(&c->code, 0xC3); /* ret */
 
-    /* Patch the frame size. */
-    c->frame_size = (int)tj_align16((size_t)c->nlocals * 8);
-    tj_patch32(&c->code, c->frame_patch, c->frame_size);
+        if (c->code.oom)
+            return tj_fail(c, "out of memory emitting code");
+
+        /* NOP out prologue pushes for local slots that do not exist. */
+        for (i = k; i < TJ_NREG_LOCALS; i++) {
+            if (i == 0) {
+                c->code.p[c->pro_push_pos[i]] = 0x90;
+            } else {
+                c->code.p[c->pro_push_pos[i]] = 0x66;
+                c->code.p[c->pro_push_pos[i] + 1] = 0x90;
+            }
+        }
+
+        /* Frame size: stack locals beyond the 4 register slots, padded so
+         * rsp stays 16-byte aligned at call sites on both ABIs. */
+        nstack = c->nlocals > TJ_NREG_LOCALS
+                     ? c->nlocals - TJ_NREG_LOCALS
+                     : 0;
+        frame = (int)tj_align16((size_t)nstack * 8);
+        if ((frame & 8) != ((k * 8) & 8))
+            frame += 8;
+        c->frame_size = frame;
+        tj_patch32(&c->code, c->frame_patch, c->frame_size);
+    }
 
     /* Resolve all forward jumps. */
     for (i = 0; i < c->nfix; i++) {
@@ -2369,6 +2567,12 @@ MBJSTurboProgram *mbjs_turbo_compile(const char *source, const char *name,
     }
 
     memcpy(mem, c->code.p, c->code.len);
+    {
+        int i;
+        uint64_t floor_addr = (uint64_t)(uintptr_t)&prog->stack_floor;
+        for (i = 0; i < c->nstack_checks; i++)
+            memcpy(mem + c->stack_checks[i], &floor_addr, sizeof(floor_addr));
+    }
     prog->mem = mem;
     prog->mem_size = total;
     prog->raw = mem;
@@ -2385,14 +2589,6 @@ MBJSTurboProgram *mbjs_turbo_compile(const char *source, const char *name,
         return NULL;
     }
     tj_emit_trampoline(c, (unsigned char *)prog->entry, prog);
-
-    /* Self-recursive bodies recurse natively with no stack check, so deep
-     * recursion would exhaust the C stack instead of throwing RangeError.
-     * Keep them on the interpreter, which enforces rt->stack_limit.
-     * ponytail: reject self-calls; add a depth counter in the prologue if
-     * native recursion perf matters. */
-    if (c->nselfcalls > 0)
-        prog->disabled = 1;
 
     if (!tj_exec_protect(prog->mem, prog->mem_size)) {
         /* On platforms where the initial mapping is already executable this
@@ -2443,6 +2639,12 @@ typedef int64_t (*TJFn1)(int64_t);
 typedef int64_t (*TJFn2)(int64_t, int64_t);
 typedef int64_t (*TJFn3)(int64_t, int64_t, int64_t);
 typedef int64_t (*TJFn4)(int64_t, int64_t, int64_t, int64_t);
+
+static void tj_arm_stack(MBJSTurboProgram *p)
+{
+    volatile char marker;
+    p->stack_floor = (uint64_t)(uintptr_t)&marker - (256u * 1024u);
+}
 
 static int64_t tj_run_raw(const MBJSTurboProgram *p, const int64_t *a)
 {
@@ -2520,6 +2722,7 @@ MBJSValue mbjs_turbo_invoke(MBJSContext *ctx, MBJSValue this_val, int argc,
     }
 
     if (!bail) {
+        tj_arm_stack(prog);
         r = tj_run_raw(prog, args);
         if (r != TJ_DEOPT_CONST)
             return MBJS_NewInt64(ctx, r);
@@ -2718,6 +2921,7 @@ int mbjs_turbo_try_whole_call(MBJSContext *ctx, const char *source, int source_l
             return 0;
         args[i] = (int64_t)MBJS_VALUE_GET_INT(argv[i]);
     }
+    tj_arm_stack(e->prog);
     r = tj_run_raw(e->prog, args);
     if (r == TJ_DEOPT_CONST) {
         e->prog->local_deopts++;
