@@ -461,9 +461,68 @@ enum {
 
 static void tj_mov_rax_imm64(TJComp *c, int64_t v)
 {
-    tj_emit8(&c->code, 0x48);
-    tj_emit8(&c->code, 0xB8);
-    tj_emit64(&c->code, (uint64_t)v);
+    /* Shortest exact encoding: zero-extended imm32 for positive values,
+     * sign-extended imm32 for negative int32, movabs otherwise. */
+    if (v >= 0 && (uint64_t)v <= 0xFFFFFFFFULL) {
+        tj_emit8(&c->code, 0xB8);
+        tj_emit32(&c->code, (uint32_t)v);
+    } else if (v >= -2147483648LL && v <= 2147483647LL) {
+        tj_emit8(&c->code, 0x48);
+        tj_emit8(&c->code, 0xC7);
+        tj_emit8(&c->code, 0xC0);
+        tj_emit32(&c->code, (uint32_t)(int32_t)v);
+    } else {
+        tj_emit8(&c->code, 0x48);
+        tj_emit8(&c->code, 0xB8);
+        tj_emit64(&c->code, (uint64_t)v);
+    }
+}
+
+static void tj_mov_rcx_imm64(TJComp *c, int64_t v)
+{
+    if (v >= 0 && (uint64_t)v <= 0xFFFFFFFFULL) {
+        tj_emit8(&c->code, 0xB9);
+        tj_emit32(&c->code, (uint32_t)v);
+    } else if (v >= -2147483648LL && v <= 2147483647LL) {
+        tj_emit8(&c->code, 0x48);
+        tj_emit8(&c->code, 0xC7);
+        tj_emit8(&c->code, 0xC1);
+        tj_emit32(&c->code, (uint32_t)(int32_t)v);
+    } else {
+        tj_emit8(&c->code, 0x48);
+        tj_emit8(&c->code, 0xB9);
+        tj_emit64(&c->code, (uint64_t)v);
+    }
+}
+
+static void tj_add_rax_imm64(TJComp *c, int64_t v)
+{
+    if (v >= -128 && v <= 127) {
+        tj_emit8(&c->code, 0x48); tj_emit8(&c->code, 0x83);
+        tj_emit8(&c->code, 0xC0); tj_emit8(&c->code, (unsigned char)v);
+    } else if (v >= -2147483648LL && v <= 2147483647LL) {
+        tj_emit8(&c->code, 0x48); tj_emit8(&c->code, 0x05);
+        tj_emit32(&c->code, (uint32_t)(int32_t)v);
+    } else {
+        tj_mov_rcx_imm64(c, v);
+        tj_emit8(&c->code, 0x48); tj_emit8(&c->code, 0x01);
+        tj_emit8(&c->code, 0xC8);              /* add rax, rcx */
+    }
+}
+
+static void tj_sub_rax_imm64(TJComp *c, int64_t v)
+{
+    if (v >= -128 && v <= 127) {
+        tj_emit8(&c->code, 0x48); tj_emit8(&c->code, 0x83);
+        tj_emit8(&c->code, 0xE8); tj_emit8(&c->code, (unsigned char)v);
+    } else if (v >= -2147483648LL && v <= 2147483647LL) {
+        tj_emit8(&c->code, 0x48); tj_emit8(&c->code, 0x2D);
+        tj_emit32(&c->code, (uint32_t)(int32_t)v);
+    } else {
+        tj_mov_rcx_imm64(c, v);
+        tj_emit8(&c->code, 0x48); tj_emit8(&c->code, 0x29);
+        tj_emit8(&c->code, 0xC8);              /* sub rax, rcx */
+    }
 }
 
 static void tj_push_rax(TJComp *c) { tj_emit8(&c->code, 0x50); }
@@ -756,14 +815,19 @@ static void tj_emit_overflow_check(TJComp *c)
 
 static void tj_emit_safe_range_check(TJComp *c)
 {
-    /* Bail out when |rax| > 2^53: the interpreter computes in doubles, so
-     * this keeps observable numeric results identical to the engine. */
-    tj_mov_rdx_imm64(c, TJ_SAFE_INT_MAX);
-    tj_cmp_rax_rdx(c);
-    tj_emit_jcc_label(c, 0x8F, c->ldeopt); /* jg */
-    tj_mov_rdx_imm64(c, -TJ_SAFE_INT_MAX);
-    tj_cmp_rax_rdx(c);
-    tj_emit_jcc_label(c, 0x8C, c->ldeopt); /* jl */
+    /* Deopt outside [-2^53, 2^53-1] (conservative subset of the exact safe
+     * integer range; deopting keeps observable doubles identical).
+     *   mov rdx,rax; sar rdx,53; inc rdx; cmp rdx,1; ja deopt
+     * 5 short instructions instead of two movabs immediates + compares. */
+    tj_emit8(&c->code, 0x48); tj_emit8(&c->code, 0x89);
+    tj_emit8(&c->code, 0xC2);                  /* mov rdx, rax */
+    tj_emit8(&c->code, 0x48); tj_emit8(&c->code, 0xC1);
+    tj_emit8(&c->code, 0xFA); tj_emit8(&c->code, 53);   /* sar rdx, 53 */
+    tj_emit8(&c->code, 0x48); tj_emit8(&c->code, 0xFF);
+    tj_emit8(&c->code, 0xC2);                  /* inc rdx */
+    tj_emit8(&c->code, 0x48); tj_emit8(&c->code, 0x83);
+    tj_emit8(&c->code, 0xFA); tj_emit8(&c->code, 1);    /* cmp rdx, 1 */
+    tj_emit_jcc_label(c, 0x87, c->ldeopt);     /* ja deopt */
 }
 
 static void tj_emit_div_guard(TJComp *c)
@@ -1054,6 +1118,33 @@ static int tj_parse_postfix(TJComp *c)
     return 1;
 }
 
+/* Probe a standalone numeric literal operand (followed only by a token that
+ * cannot continue a tighter-binding expression). Used by the immediate fast
+ * paths in parse_add/parse_rel so `n - 1` and `n < 2` avoid pushing/poping
+ * the literal through the value stack. */
+static int tj_number_ahead_plain(TJComp *c, int64_t *out)
+{
+    const char *save = c->p;
+    const char *p;
+    int64_t v;
+    char ch;
+
+    while (*c->p == ' ' || *c->p == '\t') c->p++;
+    if (!(*c->p >= '0' && *c->p <= '9')) { c->p = save; return 0; }
+    if (!tj_number(c, &v) || c->failed) { c->p = save; return 0; }
+    p = c->p;
+    while (*p == ' ' || *p == '\t') p++;
+    ch = *p;
+    if (!(ch == 0 || ch == ')' || ch == ';' || ch == ',' || ch == '?' ||
+          ch == ':' || ch == '}' || ch == ']' || ch == '\n' || ch == '\r')) {
+        c->p = save;
+        return 0;
+    }
+    c->p = p;
+    *out = v;
+    return 1;
+}
+
 static int tj_parse_unary(TJComp *c)
 {
     char name[40];
@@ -1169,6 +1260,20 @@ static int tj_parse_add(TJComp *c)
         } else {
             break;
         }
+        {
+            int64_t imm;
+            if (tj_number_ahead_plain(c, &imm)) {
+                tj_pop_rax(c);
+                c->depth--;
+                if (op == '+') tj_add_rax_imm64(c, imm);
+                else tj_sub_rax_imm64(c, imm);
+                tj_emit_overflow_check(c);
+                tj_emit_safe_range_check(c);
+                tj_push_rax(c);
+                c->depth++;
+                continue;
+            }
+        }
         if (!tj_parse_mul(c))
             return 0;
         tj_binop(c, op);
@@ -1227,6 +1332,19 @@ static int tj_parse_rel(TJComp *c)
             break;
         if (!c->cond_ctx)
             return tj_fail(c, "comparisons are only supported in a condition");
+        {
+            int64_t imm;
+            if (tj_number_ahead_plain(c, &imm)) {
+                tj_pop_rax(c);
+                c->depth--;
+                tj_mov_rcx_imm64(c, imm);
+                tj_cmp_rax_rcx(c);
+                tj_setcc_al(c, cc);
+                tj_push_rax(c);
+                c->depth++;
+                continue;
+            }
+        }
         if (!tj_parse_shift(c))
             return 0;
         tj_compare(c, cc);
