@@ -73,6 +73,7 @@ struct MBJSTurboProgram {
     void *mem;                 /* executable mapping (raw + trampoline)  */
     size_t mem_size;
     void *raw;                 /* native function                        */
+    void *shim;                /* loads r11 = &stack_floor for raw       */
     void *entry;               /* MBJSJitFn-compatible trampoline        */
     int nparams;
     char *source;
@@ -82,7 +83,8 @@ struct MBJSTurboProgram {
     unsigned long *deopt_stat;
     unsigned long *interp_stat;
     /* Lowest rsp a native self-recursive chain may reach; armed by the C
-     * caller before every top-level invocation. */
+     * caller before every top-level invocation. The entry shim loads its
+     * address into r11, which generated code never clobbers. */
     uint64_t stack_floor;
     unsigned long local_calls;
     unsigned long local_deopts;
@@ -214,10 +216,6 @@ typedef struct TJComp {
     int nfix;
     size_t selfcalls[TJ_MAX_SELFCALLS];
     int nselfcalls;
-    /* Positions of the imm64 stack-floor pointer inside the code; patched
-     * once the program struct address is known. */
-    size_t stack_checks[TJ_MAX_SELFCALLS];
-    int nstack_checks;
 
     /* Active loop nesting for break/continue. Each entry records the label to
      * jump to for `break` (after the loop) and for `continue` (the update /
@@ -1080,20 +1078,14 @@ static void tj_emit_call_self(TJComp *c)
     int pad = (c->depth & 1) != 0;
     size_t pos;
 
-    /* Native recursion guard: if rsp dropped below prog->stack_floor, bail
-     * out before the recursive call. The sentinel propagates back through
-     * the callers' return checks to the interpreter, which then enforces
-     * the engine stack limit and throws RangeError when appropriate. */
-    if (c->nstack_checks < TJ_MAX_SELFCALLS) {
-        c->stack_checks[c->nstack_checks++] = c->code.len + 2;
-        tj_emit8(&c->code, 0x48);
-        tj_emit8(&c->code, 0xB8); /* mov rax, &prog->stack_floor */
-        tj_emit64(&c->code, 0);
-        tj_emit8(&c->code, 0x48);
-        tj_emit8(&c->code, 0x3B);
-        tj_emit8(&c->code, 0x20); /* cmp rsp, [rax] */
-        tj_emit_jcc_label(c, 0x82, c->ldeopt); /* jb deopt */
-    }
+    /* Native recursion guard: r11 is loaded with &prog->stack_floor by the
+     * entry shim and preserved across recursive calls. If rsp fell below the
+     * floor, bail out before the recursive call; the sentinel propagates
+     * back to the interpreter, which enforces RangeError. */
+    tj_emit8(&c->code, 0x49);
+    tj_emit8(&c->code, 0x3B);
+    tj_emit8(&c->code, 0x23); /* cmp rsp, [r11] */
+    tj_emit_jcc_label(c, 0x82, c->ldeopt); /* jb deopt */
 
     if (pad)
         tj_sub_rsp8(c);
@@ -2545,7 +2537,7 @@ MBJSTurboProgram *mbjs_turbo_compile(const char *source, const char *name,
     }
 
     raw_size = tj_align16(c->code.len);
-    tramp_size = 64;
+    tramp_size = 96; /* 64-byte ABI trampoline + 32-byte entry shim */
     total = raw_size + tramp_size;
     mem = (unsigned char *)tj_exec_alloc(total);
     if (mem == NULL) {
@@ -2567,12 +2559,6 @@ MBJSTurboProgram *mbjs_turbo_compile(const char *source, const char *name,
     }
 
     memcpy(mem, c->code.p, c->code.len);
-    {
-        int i;
-        uint64_t floor_addr = (uint64_t)(uintptr_t)&prog->stack_floor;
-        for (i = 0; i < c->nstack_checks; i++)
-            memcpy(mem + c->stack_checks[i], &floor_addr, sizeof(floor_addr));
-    }
     prog->mem = mem;
     prog->mem_size = total;
     prog->raw = mem;
@@ -2589,6 +2575,19 @@ MBJSTurboProgram *mbjs_turbo_compile(const char *source, const char *name,
         return NULL;
     }
     tj_emit_trampoline(c, (unsigned char *)prog->entry, prog);
+    if (c->nselfcalls > 0) {
+        /* Entry shim: mov r11, &prog->stack_floor; mov rax, raw; jmp rax.
+         * It preserves all argument registers and tail-jumps to the body. */
+        unsigned char *q = mem + raw_size + 64;
+        uint64_t floor_addr = (uint64_t)(uintptr_t)&prog->stack_floor;
+        uint64_t raw_addr = (uint64_t)(uintptr_t)prog->raw;
+        q[0] = 0x49; q[1] = 0xBB;
+        memcpy(q + 2, &floor_addr, sizeof(floor_addr));
+        q[10] = 0x48; q[11] = 0xB8;
+        memcpy(q + 12, &raw_addr, sizeof(raw_addr));
+        q[20] = 0xFF; q[21] = 0xE0;
+        prog->shim = q;
+    }
 
     if (!tj_exec_protect(prog->mem, prog->mem_size)) {
         /* On platforms where the initial mapping is already executable this
@@ -2648,17 +2647,18 @@ static void tj_arm_stack(MBJSTurboProgram *p)
 
 static int64_t tj_run_raw(const MBJSTurboProgram *p, const int64_t *a)
 {
+    void *fn = p->shim != NULL ? p->shim : p->raw;
     switch (p->nparams) {
     case 0:
-        return ((TJFn0)p->raw)();
+        return ((TJFn0)fn)();
     case 1:
-        return ((TJFn1)p->raw)(a[0]);
+        return ((TJFn1)fn)(a[0]);
     case 2:
-        return ((TJFn2)p->raw)(a[0], a[1]);
+        return ((TJFn2)fn)(a[0], a[1]);
     case 3:
-        return ((TJFn3)p->raw)(a[0], a[1], a[2]);
+        return ((TJFn3)fn)(a[0], a[1], a[2]);
     case 4:
-        return ((TJFn4)p->raw)(a[0], a[1], a[2], a[3]);
+        return ((TJFn4)fn)(a[0], a[1], a[2], a[3]);
     default:
         return TJ_DEOPT_CONST;
     }
@@ -2722,7 +2722,8 @@ MBJSValue mbjs_turbo_invoke(MBJSContext *ctx, MBJSValue this_val, int argc,
     }
 
     if (!bail) {
-        tj_arm_stack(prog);
+        if (prog->shim != NULL)
+            tj_arm_stack(prog);
         r = tj_run_raw(prog, args);
         if (r != TJ_DEOPT_CONST)
             return MBJS_NewInt64(ctx, r);
@@ -2894,44 +2895,73 @@ static TJWholeEntry *tj_whole_get(const char *src, int src_len, int nparams,
     return NULL; /* table full: give up on caching this function */
 }
 
-int mbjs_turbo_try_whole_call(MBJSContext *ctx, const char *source, int source_len,
-                              int nparams, MBJSValue this_val, int argc,
-                              MBJSValueConst *argv, MBJSValue *out)
+/* Run one already-compiled program with int32-tagged arguments. Return
+ * contract: 1 = ran natively, *out set; 2 = program disabled (caller may
+ * mark the function permanently rejected); 0 = temporarily not usable
+ * (non-int argument, missing arg, deopt). */
+int mbjs_turbo_run_prog(MBJSContext *ctx, void *prog_ptr, int argc,
+                        MBJSValueConst *argv, MBJSValue *out)
 {
-    TJWholeEntry *e;
+    MBJSTurboProgram *p = (MBJSTurboProgram *)prog_ptr;
     int64_t args[TJ_MAX_PARAMS];
     int64_t r;
-    int i, hard = 0;
+    int i, nparams;
 
-    (void)this_val;
-    /* Return contract: 1 = ran natively, *out set; 2 = permanently outside
-     * the TurboJet subset (caller may stop probing this function); 0 =
-     * temporarily not usable (inactive, non-int args, deopt budget). */
-    if (ctx == NULL || source == NULL || out == NULL)
+    if (ctx == NULL || p == NULL || out == NULL)
         return 0;
-    if (!mbjs_turbo_whole_active())
-        return 0;
+    if (p->disabled)
+        return 2;
+    nparams = p->nparams;
     if (nparams < 0 || nparams > TJ_MAX_PARAMS || argc < nparams)
         return 0;
-    e = tj_whole_get(source, source_len, nparams, &hard);
-    if (e == NULL) return hard ? 2 : 0;
-    if (e->prog == NULL || e->prog->disabled) return 2;
     for (i = 0; i < nparams; i++) {
         if (MBJS_VALUE_GET_TAG(argv[i]) != MBJS_TAG_INT)
             return 0;
         args[i] = (int64_t)MBJS_VALUE_GET_INT(argv[i]);
     }
-    tj_arm_stack(e->prog);
-    r = tj_run_raw(e->prog, args);
+    if (p->shim != NULL)
+        tj_arm_stack(p);
+    r = tj_run_raw(p, args);
     if (r == TJ_DEOPT_CONST) {
-        e->prog->local_deopts++;
-        if (e->prog->local_deopts <= 3 && getenv("MBJS_TJ_TRACE") != NULL)
-            fprintf(stderr, "[turboj] deopt #%lu: %.48s\n",
-                    e->prog->local_deopts, source);
-        if (e->prog->local_deopts > 64)
-            e->prog->disabled = 1;
+        p->local_deopts++;
+        if (p->local_deopts <= 3 && getenv("MBJS_TJ_TRACE") != NULL)
+            fprintf(stderr, "[turboj] deopt #%lu\n", p->local_deopts);
+        if (p->local_deopts > 64)
+            p->disabled = 1;
         return 0;
     }
     *out = MBJS_NewInt64(ctx, r);
     return 1;
+}
+
+int mbjs_turbo_try_whole_call(MBJSContext *ctx, const char *source, int source_len,
+                              int nparams, MBJSValue this_val, int argc,
+                              MBJSValueConst *argv, MBJSValue *out,
+                              void **out_prog)
+{
+    TJWholeEntry *e;
+    int hard = 0;
+
+    (void)this_val;
+    if (out_prog != NULL)
+        *out_prog = NULL;
+    /* Return contract: 1 = ran natively, *out set; 2 = permanently outside
+     * the TurboJet subset (caller may stop probing this function); 0 =
+     * temporarily not usable (inactive, non-int args, deopt budget). */
+    if (ctx == NULL || source == NULL || out == NULL)
+        return 0;
+    if (tj_whole_active < 0) {
+        if (!mbjs_turbo_whole_active())
+            return 0;
+    } else if (!tj_whole_active) {
+        return 0;
+    }
+    if (nparams < 0 || nparams > TJ_MAX_PARAMS || argc < nparams)
+        return 0;
+    e = tj_whole_get(source, source_len, nparams, &hard);
+    if (e == NULL) return hard ? 2 : 0;
+    if (e->prog == NULL || e->prog->disabled) return 2;
+    if (out_prog != NULL)
+        *out_prog = e->prog;
+    return mbjs_turbo_run_prog(ctx, e->prog, argc, argv, out);
 }
