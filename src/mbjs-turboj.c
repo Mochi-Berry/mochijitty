@@ -3198,14 +3198,19 @@ static TJWholeEntry *tj_whole_get(const char *src, int src_len, int nparams,
     unsigned i;
     if (hard) *hard = 0;
     /* Pointer identity of the bytecode's immutable source string, guarded by
-     * length, param count and the first 4 bytes (a recycled allocation with
-     * a different function almost never shares all of them). This keeps the
-     * per-call rejection path down to a few compares. */
+     * length and param count. The bytes must be verified against the
+     * entry's own copy of the source, never against tj_fast_src itself:
+     * when the original source allocation is freed and recycled for a
+     * different function of the same length (common: "(function (n) {
+     * return n * n; })" vs "(function (n) { return n / 0; })"), src ==
+     * tj_fast_src again and comparing src with tj_fast_src compares the
+     * new text with itself, yielding a stale hit for the old function.
+     * Hard misses (no entry copy to verify against) fall through to the
+     * table lookup, which memcmps correctly. */
     if (src == tj_fast_src && src_len == tj_fast_len &&
-        nparams == tj_fast_nparams &&
-        (src_len < 4 ||
-         *(const uint32_t *)(const void *)src ==
-         *(const uint32_t *)(const void *)tj_fast_src)) {
+        nparams == tj_fast_nparams && tj_fast_entry != NULL &&
+        tj_fast_entry->src_len == src_len &&
+        memcmp(tj_fast_entry->src, src, (size_t)src_len) == 0) {
         if (hard) *hard = tj_fast_hard;
         return tj_fast_entry;
     }
