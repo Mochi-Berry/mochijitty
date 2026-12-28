@@ -8,7 +8,11 @@ import { cachePath, registerSource } from "../script/index.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const CLI = join(HERE, "..", "script", "cli.js");
-const TMP = "C:/Users/ADMINI~1/AppData/Local/Temp/opencode/mjit/js";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+const TMP = process.env.MJ_TEST_CACHE_DIR
+  ? join(process.env.MJ_TEST_CACHE_DIR, "js")
+  : join(tmpdir(), "mochijitty-test", "js");
 mkdirSync(TMP, { recursive: true });
 
 let passed = 0;

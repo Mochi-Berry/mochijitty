@@ -47,8 +47,24 @@
 #endif
 #include <windows.h>
 #else
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#if defined(__linux__) && !defined(_DEFAULT_SOURCE)
+#define _DEFAULT_SOURCE 1
+#endif
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE 1
+#endif
 #include <sys/mman.h>
 #include <unistd.h>
+#if defined(MAP_ANONYMOUS)
+#define TJ_MAP_ANON MAP_ANONYMOUS
+#elif defined(MAP_ANON)
+#define TJ_MAP_ANON MAP_ANON
+#else
+#define TJ_MAP_ANON 0
+#endif
 #endif
 
 #define TJ_DEOPT_CONST INT64_MIN
@@ -2510,7 +2526,7 @@ static void *tj_exec_alloc(size_t n)
                         PAGE_EXECUTE_READWRITE);
 #elif defined(__unix__) || defined(__APPLE__)
     void *p = mmap(NULL, n, PROT_READ | PROT_WRITE,
-                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                   MAP_PRIVATE | TJ_MAP_ANON, -1, 0);
     return p == MAP_FAILED ? NULL : p;
 #else
     (void)n;

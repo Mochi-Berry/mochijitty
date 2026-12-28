@@ -10,24 +10,39 @@ ifeq ($(shell command -v $(firstword $(CC)) >/dev/null 2>&1; echo $$?),1)
 endif
 
 CFLAGS  ?= -O2 -g -Wall -Wextra -std=c99 -fno-omit-frame-pointer
-CPPFLAGS += -Iinclude
+CPPFLAGS += -Iinclude -Isrc
 LDFLAGS ?=
 LDLIBS   =
+UNAME_S := $(shell uname -s 2>/dev/null)
 ifeq ($(OS),Windows_NT)
   EXE := .exe
   LDLIBS += -lpsapi
+  MAILARD_DIR ?= E:/bcf/cmochicode-aot/src/mailard
+  ENGINE_DIR  ?= E:/bcf/mochiberry
+  SYS_LIBS     = -lpthread -lkernel32 -luser32 -lgdi32 -lwinspool -lshell32 -lole32 -loleaut32 -luuid -lcomdlg32 -ladvapi32 -lpsapi
 else
   EXE :=
-  LDLIBS += -ldl
+  CFLAGS += -pthread
+  LDLIBS += -pthread
+  ifneq ($(UNAME_S),Darwin)
+    LDLIBS += -ldl
+  endif
+  MAILARD_DIR ?= ../cmochicode-aot/src/mailard
+  ENGINE_DIR  ?= ../libmochiberry
+  SYS_LIBS     = -lpthread -lm
 endif
 
-MAILARD_DIR ?= E:/bcf/cmochicode-aot/src/mailard
 MAILARD_SRC :=
 MAILARD_INC :=
 ifneq ($(wildcard $(MAILARD_DIR)/mailard.c),)
   MAILARD_SRC := src/mj_mailard.c
   MAILARD_INC := -DMJ_WITH_MAILARD -I$(MAILARD_DIR)
   MAILARD_LINK := $(MAILARD_DIR)/mailard.c
+  MAILARD_TEST := bin/mailard_test$(EXE)
+  MAILARD_RUN := ./bin/mailard_test$(EXE)
+else
+  MAILARD_TEST :=
+  MAILARD_RUN := @echo "mailard not present ($(MAILARD_DIR)): mailard_test skipped"
 endif
 
 CORE_SRC := src/mbcd.c src/mj_slice.c src/mj_emit_c99.c src/mj_load.c \
@@ -36,9 +51,7 @@ CORE_OBJ := $(CORE_SRC:.c=.o)
 
 .PHONY: all lib test bench js armtest integration hot-test clean
 
-ENGINE_DIR   ?= E:/bcf/mochiberry
-ENGINE_BUILD ?= $(ENGINE_DIR)/build_lead
-SYS_LIBS      = -lpthread -lkernel32 -luser32 -lgdi32 -lwinspool -lshell32                 -lole32 -loleaut32 -luuid -lcomdlg32 -ladvapi32 -lpsapi
+ENGINE_BUILD ?= $(ENGINE_DIR)/build
 
 all: lib bin/mochijitty_native$(EXE)
 
@@ -57,13 +70,13 @@ bin/mochijitty_native$(EXE): src/mj_cli.c $(CORE_OBJ) | bin
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(MAILARD_INC) $^ $(MAILARD_LINK) $(LDFLAGS) $(LDLIBS) -o $@
 
 test: bin/mbcd_selftest$(EXE) bin/slice_test$(EXE) bin/emit_test$(EXE) bin/cache_test$(EXE) \
-      bin/mailard_test$(EXE) bin/raw_test$(EXE) bin/ptr_test$(EXE) \
+      $(MAILARD_TEST) bin/raw_test$(EXE) bin/ptr_test$(EXE) \
       bin/tier_test$(EXE) bin/storage_test$(EXE) bin/tier0_test$(EXE) \
       bin/llvm_selftest$(EXE) bin/mochijitty_native$(EXE)
 	./bin/mbcd_selftest$(EXE)
 	./bin/slice_test$(EXE)
 	./bin/emit_test$(EXE)
-	./bin/mailard_test$(EXE)
+	$(MAILARD_RUN)
 	./bin/raw_test$(EXE)
 	./bin/cache_test$(EXE)
 	./bin/ptr_test$(EXE)
@@ -139,4 +152,4 @@ bin/bench_1m$(EXE): test/bench_1m.c $(CORE_OBJ) | bin
 	$(CC) $(CFLAGS) $(CPPFLAGS) -Isrc $(MAILARD_INC) $^ $(MAILARD_LINK) $(LDFLAGS) $(LDLIBS) -o $@
 
 clean:
-	rm -f src/*.o bin/*.a bin/*$(EXE) bin/*.dll bin/*.mbcd mj-*.dll mochijit-*.mbcd
+	rm -f src/*.o bin/*.a bin/*$(EXE) bin/*.dll bin/*.so bin/*.dylib bin/*.mbcd mj-*.dll mj-*.so mj-*.dylib mochijit-*.mbcd

@@ -29,6 +29,7 @@ static char *mj_strtok_r(char *str, const char *delim, char **save) {
 
 /* mj_load.c: C compiler for the C99 path (MJ_CC, tcc, gcc). */
 const char *mj_cc_default(void);
+const char *mj_default_cache_dir(void);
 
 typedef struct MjLoaded {
     uint64_t fn_hash;

@@ -6,6 +6,7 @@
  * the wall time is under 1 ms. Also proves slice reuse (second compile does
  * not re-emit) and a .mbcd export/load roundtrip.
  */
+#include "mj_platform.h"
 #include "mochijitty.h"
 #include "mj_internal.h"
 
@@ -32,6 +33,19 @@ static double now_ms(void)
     return (double)t.tv_sec * 1e3 + (double)t.tv_nsec / 1e6;
 }
 #endif
+
+
+/* Portable scratch dir: MJ_TEST_CACHE_DIR, else TMPDIR/TEMP, else bin/. */
+static const char *mj_test_cache(const char *leaf)
+{
+    static char buf[1024];
+    const char *base = getenv("MJ_TEST_CACHE_DIR");
+    if (!base || !*base) base = getenv("TMPDIR");
+    if (!base || !*base) base = getenv("TEMP");
+    if (!base || !*base) base = "bin";
+    snprintf(buf, sizeof buf, "%s/mochijitty-test/%s", base, leaf);
+    return buf;
+}
 
 static int fails;
 #define CHECK(cond, name)                                                     \
@@ -77,7 +91,7 @@ static int split_fields(const char *meta, char names[][64], int max)
 
 int main(void)
 {
-    const char *cache = "C:/Users/ADMINI~1/AppData/Local/Temp/opencode/mjit/benchcache";
+    const char *cache = mj_test_cache("benchcache");
     MjOptions opt = {0};
     opt.cache_dir = cache;
     MjEngine *e = mj_new(&opt);

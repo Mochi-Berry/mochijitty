@@ -5,6 +5,7 @@
  * cache is just <cache_dir>/<tag>.c and <cache_dir>/<tag>.dll: reuse the dll
  * when it is at least as new as the .c file, compile otherwise.
  */
+#include "mj_platform.h"
 #include "mj_emit.h"
 #include "mochijitty.h"
 
@@ -13,11 +14,6 @@
 #include <string.h>
 #include <sys/stat.h>
 
-#ifdef _WIN32
-#  define MJ_DLL_EXT ".dll"
-#else
-#  define MJ_DLL_EXT ".so"
-#endif
 
 /* platform split, implemented in mj_load.c */
 void *mj_load_library(const char *path);
@@ -96,6 +92,16 @@ static int mj_run_cc(const char *cpath, const char *dllpath,
 #if defined(_WIN32)
         argv[n++] = "-target"; argv[n++] = "x86_64-windows";
         argv[n++] = "-ofmt"; argv[n++] = "dll";
+#elif defined(__APPLE__)
+#  if defined(__aarch64__)
+        argv[n++] = "-target"; argv[n++] = "aarch64-apple-darwin";
+#  else
+        argv[n++] = "-target"; argv[n++] = "x86_64-apple-darwin";
+#  endif
+        argv[n++] = "-ofmt"; argv[n++] = "dylib";
+#elif defined(__aarch64__)
+        argv[n++] = "-target"; argv[n++] = "aarch64-linux";
+        argv[n++] = "-ofmt"; argv[n++] = "so";
 #else
         argv[n++] = "-target"; argv[n++] = "x86_64-linux";
         argv[n++] = "-ofmt"; argv[n++] = "so";
@@ -252,7 +258,7 @@ int mj_emit_dll_ex(const char *c_source, const char *entry_symbol,
         if (err && errsz) snprintf(err, errsz, "cache path too long");
         return MJ_ERR;
     }
-    n = snprintf(stem, sizeof stem, "%s%s", tag, MJ_DLL_EXT);
+    n = snprintf(stem, sizeof stem, "%s%s", tag, MJ_SHLIB_EXT);
     if (n < 0 || (size_t)n >= sizeof stem ||
         mj_path_join(dllpath, sizeof dllpath, cache_dir, stem) != 0) {
         if (err && errsz) snprintf(err, errsz, "cache path too long");

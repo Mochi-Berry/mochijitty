@@ -10,6 +10,7 @@
  * relocations are recognised by the format but not loaded yet (mj_engine.c
  * owns that step in phase 2 - see docs/DESIGN.md section 9).
  */
+#include "mj_platform.h"
 #include "mj_internal.h"
 
 #include <stdio.h>
@@ -20,13 +21,11 @@
 #  include <direct.h>
 #  include <windows.h>
 #  define MJ_MKDIR(p) _mkdir(p)
-#  define MJ_DLL_EXT ".dll"
 #else
 #  include <dlfcn.h>
 #  include <sys/stat.h>
 #  include <sys/types.h>
 #  define MJ_MKDIR(p) mkdir(p, 0755)
-#  define MJ_DLL_EXT ".so"
 #endif
 
 static int mj_mkdir_p_impl(const char *path)
@@ -82,7 +81,7 @@ MjEngine *mj_new(const MjOptions *opts)
     if (!e) return NULL;
     if (opts) e->opt = *opts;
     if (!e->opt.cc) e->opt.cc = mj_cc_default();
-    if (!e->opt.cache_dir) e->opt.cache_dir = ".";
+    if (!e->opt.cache_dir) e->opt.cache_dir = mj_default_cache_dir();
     snprintf(e->cache_dir, sizeof e->cache_dir, "%s", e->opt.cache_dir);
     e->arch = e->opt.arch ? e->opt.arch : mj_host_arch();
     {   /* warm start: reuse the per-arch dictionary when it exists */
@@ -237,7 +236,7 @@ static int mj_extract_payload(const Mbcd *m, const MbcdEntry *ent,
     snprintf(name, sizeof name, "%016llx-%u-t%u",
              (unsigned long long)ent->fn_hash, ent->block_id, ent->tier);
     int n = snprintf(b->artifact, sizeof b->artifact, "%s/%s%s", dir, name,
-                     MJ_DLL_EXT);
+                     MJ_SHLIB_EXT);
     if (n <= 0 || (size_t)n >= sizeof b->artifact) return MJ_ERR;
 
     /* Windows locks a mapped DLL against writes: when the artifact already

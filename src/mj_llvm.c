@@ -17,39 +17,135 @@
  *   LLVMBuildLoad2, LLVMBuildPhi, LLVMBuildInBoundsGEP2, LLVMBuildStore,
  *   LLVMBuildGEP2 is NOT exported - the in-bounds form is.
  */
+#include "mj_platform.h"
 #include "mj_llvm.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+/* The LLVM tier is optional everywhere: the shared library is loaded
+ * dynamically (LoadLibrary on Windows, dlopen on Linux/macOS/BSD) and
+ * every failure is a clean "tier unavailable", never a build error.
+ * MJ_LLVM_LIB overrides the search list. */
 #if defined(_WIN32)
 #  include <windows.h>
 #else
-#  error "mj_llvm.c: the LLVM JIT path is implemented for Windows only in this build"
+#  include <dlfcn.h>
 #endif
 
 typedef void *P;
 
-static HMODULE g_dll;
-static int g_init_x86_done;
+static void *g_dll;
+static int g_init_target_done;
 
-static P gp(const char *n) { return (P)GetProcAddress(g_dll, n); }
-static int have(const char *n) { return GetProcAddress(g_dll, n) != NULL; }
+static P gp(const char *n)
+{
+#if defined(_WIN32)
+    return (P)GetProcAddress((HMODULE)g_dll, n);
+#else
+    return (P)dlsym(g_dll, n);
+#endif
+}
+static int have(const char *n) { return gp(n) != NULL; }
 
 static void dll_unload(void)
 {
-    if (g_dll) { FreeLibrary(g_dll); g_dll = NULL; }
+    if (!g_dll) return;
+#if defined(_WIN32)
+    FreeLibrary((HMODULE)g_dll);
+#else
+    dlclose(g_dll);
+#endif
+    g_dll = NULL;
 }
 
-static int dll_load(const char *path, char *err, size_t errsz)
+static int dll_try(const char *path)
 {
-    g_dll = LoadLibraryA(path);
-    if (!g_dll) {
+#if defined(_WIN32)
+    g_dll = (void *)LoadLibraryA(path);
+#else
+    g_dll = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+#endif
+    return g_dll != NULL;
+}
+
+static int dll_load(char *err, size_t errsz)
+{
+    static const char *const candidates[] = {
+#if defined(_WIN32)
+        "LLVM-C.dll",
+        "C:/Program Files/LLVM/bin/LLVM-C.dll",
+#elif defined(__APPLE__)
+        "libLLVM.dylib",
+        "/opt/homebrew/opt/llvm/lib/libLLVM.dylib",
+        "/usr/local/opt/llvm/lib/libLLVM.dylib",
+        "/opt/local/libexec/llvm/lib/libLLVM.dylib",
+#else
+        "libLLVM.so",
+        "libLLVM-22.so", "libLLVM-21.so", "libLLVM-20.so",
+        "libLLVM-19.so", "libLLVM-18.so", "libLLVM-17.so",
+        "/usr/lib/llvm/lib/libLLVM.so",
+        "/usr/local/lib/libLLVM.so",
+#endif
+        NULL
+    };
+    const char *env = getenv("MJ_LLVM_LIB");
+    int i;
+    if (g_dll) return 1;
+    if (env && *env) {
+        if (dll_try(env)) return 1;
         if (err && errsz)
-            snprintf(err, errsz, "mj_llvm: cannot load \"%s\"", path);
+            snprintf(err, errsz, "mj_llvm: cannot load MJ_LLVM_LIB=\"%s\"", env);
         return 0;
     }
+    for (i = 0; candidates[i]; i++)
+        if (dll_try(candidates[i])) return 1;
+    if (err && errsz)
+        snprintf(err, errsz,
+                 "mj_llvm: LLVM shared library not found (set MJ_LLVM_LIB)");
+    return 0;
+}
+
+/* Native-target registration symbol prefix for this host, or NULL when
+ * the LLVM tier has no native backend wired here (clean fallback). */
+static const char *llvm_target_prefix(void)
+{
+#if defined(__x86_64__) || defined(_M_X64)
+    return "LLVMInitializeX86";
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    return "LLVMInitializeAArch64";
+#else
+    return NULL;
+#endif
+}
+
+static int llvm_init_target(char *err, size_t errsz)
+{
+    static const char *const suffixes[] = {
+        "TargetInfo", "Target", "TargetMC", "AsmPrinter", NULL
+    };
+    const char *prefix = llvm_target_prefix();
+    char name[96];
+    int i;
+    if (!prefix) {
+        if (err && errsz)
+            snprintf(err, errsz, "mj_llvm: no native LLVM backend for this arch");
+        return 0;
+    }
+    if (g_init_target_done) return 1;
+    for (i = 0; suffixes[i]; i++) {
+        void (*fn)(void);
+        snprintf(name, sizeof name, "%s%s", prefix, suffixes[i]);
+        fn = (void (*)(void))gp(name);
+        if (!fn) {
+            if (err && errsz)
+                snprintf(err, errsz, "mj_llvm: missing symbol %s", name);
+            return 0;
+        }
+        fn();
+    }
+    g_init_target_done = 1;
     return 1;
 }
 
@@ -89,7 +185,7 @@ int mj_llvm_available(void)
 {
     static int cached = -1;
     if (cached >= 0) return cached;
-    if (!dll_load("C:/Program Files/LLVM/bin/LLVM-C.dll", NULL, 0)) {
+    if (!dll_load(NULL, 0)) {
         cached = 0;
         return 0;
     }
@@ -99,13 +195,15 @@ int mj_llvm_available(void)
              have("LLVMOrcCreateNewThreadSafeModule") &&
              have("LLVMOrcLLJITGetMainJITDylib") &&
              have("LLVMOrcLLJITAddLLVMIRModule") &&
-             have("LLVMOrcCreateNewThreadSafeContextFromLLVMContext") &&
+             (have("LLVMOrcCreateNewThreadSafeContextFromLLVMContext") ||
+              (have("LLVMOrcCreateNewThreadSafeContext") &&
+               have("LLVMOrcThreadSafeContextGetContext"))) &&
              have("LLVMBuildLoad2") &&
              have("LLVMBuildPhi") &&
              have("LLVMBuildInBoundsGEP2") &&
              have("LLVMBuildStore") &&
              have("LLVMContextCreate") &&
-             have("LLVMInitializeX86TargetInfo");
+             llvm_target_prefix() != NULL;
     dll_unload();
     cached = ok ? 1 : 0;
     return cached;
@@ -131,7 +229,7 @@ void *mj_llvm_compile_affine(unsigned long long start,
     P phi_i, phi_acc, cond, product, next_acc, next_i;
     P preds[2], in_i[2], in_acc[2];
     P gep_idx_n[1], gep_idx_acc[1], gep_idx_ret_acc[1], gep_idx_ret_i[1];
-    P jit = NULL, bld, tsc, tsm, dyl, oerr, addr;
+    P jit = NULL, bld, tsc = NULL, tsm, dyl, oerr, addr;
     int32_t idx_n_val = (int32_t)bound_field;
     int32_t idx_acc_val = (int32_t)acc_field;
     int32_t idx_ret_acc_val = (int32_t)acc_field;
@@ -150,7 +248,7 @@ void *mj_llvm_compile_affine(unsigned long long start,
         return NULL;
     }
 
-    if (!dll_load("C:/Program Files/LLVM/bin/LLVM-C.dll", err, errsz)) return NULL;
+    if (!dll_load(err, errsz)) return NULL;
 
 #define REQUIRE(sym) do { if (!gp(sym)) {                                \
         if (err && errsz) snprintf(err, errsz, "mj_llvm: missing symbol %s", sym); \
@@ -180,11 +278,6 @@ void *mj_llvm_compile_affine(unsigned long long start,
     REQUIRE("LLVMPositionBuilderAtEnd");
     REQUIRE("LLVMAddIncoming");
     REQUIRE("LLVMVerifyModule");
-    REQUIRE("LLVMInitializeX86TargetInfo");
-    REQUIRE("LLVMInitializeX86Target");
-    REQUIRE("LLVMInitializeX86TargetMC");
-    REQUIRE("LLVMInitializeX86AsmPrinter");
-    REQUIRE("LLVMOrcCreateNewThreadSafeContextFromLLVMContext");
     REQUIRE("LLVMOrcCreateNewThreadSafeModule");
     REQUIRE("LLVMOrcCreateLLJITBuilder");
     REQUIRE("LLVMOrcCreateLLJIT");
@@ -194,17 +287,25 @@ void *mj_llvm_compile_affine(unsigned long long start,
     REQUIRE("LLVMGetErrorMessage");
 #undef REQUIRE
 
-    /* native target registration (idempotent) */
-    if (!g_init_x86_done) {
-        ((void (*)(void))gp("LLVMInitializeX86TargetInfo"))();
-        ((void (*)(void))gp("LLVMInitializeX86Target"))();
-        ((void (*)(void))gp("LLVMInitializeX86TargetMC"))();
-        ((void (*)(void))gp("LLVMInitializeX86AsmPrinter"))();
-        g_init_x86_done = 1;
-    }
+    /* native target registration (idempotent, arch-aware) */
+    if (!llvm_init_target(err, errsz)) { dll_unload(); return NULL; }
 
     /* ---- build the module ---- */
-    ctx   = ((P (*)(void))gp("LLVMContextCreate"))();
+    /* LLVM >= 22 wraps an existing context; older LLVM creates the
+     * thread-safe context first and lends its context out. Support both
+     * spellings so distro libLLVM (17-21) works, not just LLVM 22. */
+    if (gp("LLVMOrcCreateNewThreadSafeContextFromLLVMContext")) {
+        ctx = ((P (*)(void))gp("LLVMContextCreate"))();
+    } else if (gp("LLVMOrcCreateNewThreadSafeContext") &&
+               gp("LLVMOrcThreadSafeContextGetContext")) {
+        tsc = ((P (*)(void))gp("LLVMOrcCreateNewThreadSafeContext"))();
+        ctx = tsc ? ((P (*)(P))gp("LLVMOrcThreadSafeContextGetContext"))(tsc)
+                  : NULL;
+    } else {
+        if (err && errsz)
+            snprintf(err, errsz, "mj_llvm: missing ThreadSafeContext symbols");
+        dll_unload(); return NULL;
+    }
     if (!ctx) { if (err && errsz) snprintf(err, errsz, "mj_llvm: ctx"); dll_unload(); return NULL; }
     mod   = ((P (*)(const char *, P))gp("LLVMModuleCreateWithNameInContext"))("mj_llvm", ctx);
     i64   = ((P (*)(P))gp("LLVMInt64TypeInContext"))(ctx);
@@ -394,7 +495,8 @@ void *mj_llvm_compile_affine(unsigned long long start,
         g_orc_err = oerr; orc_err_msg(err, errsz);
         dll_unload(); return NULL;
     }
-    tsc = ((P (*)(P))gp("LLVMOrcCreateNewThreadSafeContextFromLLVMContext"))(ctx);
+    if (!tsc)
+        tsc = ((P (*)(P))gp("LLVMOrcCreateNewThreadSafeContextFromLLVMContext"))(ctx);
     tsm = ((P (*)(P, P))gp("LLVMOrcCreateNewThreadSafeModule"))(mod, tsc);
     dyl = ((P (*)(P))gp("LLVMOrcLLJITGetMainJITDylib"))(jit);
     oerr = ((P (*)(P, P, P))gp("LLVMOrcLLJITAddLLVMIRModule"))(jit, dyl, tsm);

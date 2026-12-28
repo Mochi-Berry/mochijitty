@@ -4,6 +4,7 @@
  * LoadLibraryA/dlopen, symbol lookup, unload, path join and mkdir -p.
  * Windows and POSIX differences stay here; mj_emit_c99.c stays portable.
  */
+#include "mj_platform.h"
 #include "mj_emit.h"
 
 #include <errno.h>
@@ -21,8 +22,14 @@
 #  include <sys/stat.h>
 #else
 #  include <dlfcn.h>
+#  include <fcntl.h>
 #  include <sys/stat.h>
 #  include <sys/types.h>
+#  include <sys/wait.h>
+#  include <unistd.h>
+#  if defined(__APPLE__)
+#    include <pthread.h>
+#  endif
 #endif
 
 /* ---- C compiler for the C99 path ---- */
@@ -39,6 +46,59 @@ const char *mj_cc_default(void)
 #else
     return (e && *e) ? e : "cc";
 #endif
+}
+
+/* Portable default cache directory: MJ_CACHE_DIR wins, then the OS cache
+ * location (LOCALAPPDATA on Windows, ~/Library/Caches on macOS,
+ * $XDG_CACHE_HOME or ~/.cache on Linux/Unix), then TMPDIR/TEMP, and only
+ * as a last resort a plain relative directory. Never a hardcoded
+ * user-specific path. */
+const char *mj_default_cache_dir(void)
+{
+    static char buf[1024];
+    const char *e = getenv("MJ_CACHE_DIR");
+    int n;
+    if (e && *e) return e;
+#if defined(_WIN32)
+    e = getenv("LOCALAPPDATA");
+    if (e && *e) {
+        n = snprintf(buf, sizeof buf, "%s/mochijitty/cache", e);
+        if (n > 0 && (size_t)n < sizeof buf) return buf;
+    }
+    e = getenv("TEMP");
+    if (e && *e) {
+        n = snprintf(buf, sizeof buf, "%s/mochijitty-cache", e);
+        if (n > 0 && (size_t)n < sizeof buf) return buf;
+    }
+#elif defined(__APPLE__)
+    e = getenv("HOME");
+    if (e && *e) {
+        n = snprintf(buf, sizeof buf, "%s/Library/Caches/mochijitty", e);
+        if (n > 0 && (size_t)n < sizeof buf) return buf;
+    }
+    e = getenv("TMPDIR");
+    if (e && *e) {
+        n = snprintf(buf, sizeof buf, "%s/mochijitty-cache", e);
+        if (n > 0 && (size_t)n < sizeof buf) return buf;
+    }
+#else
+    e = getenv("XDG_CACHE_HOME");
+    if (e && *e) {
+        n = snprintf(buf, sizeof buf, "%s/mochijitty", e);
+        if (n > 0 && (size_t)n < sizeof buf) return buf;
+    }
+    e = getenv("HOME");
+    if (e && *e) {
+        n = snprintf(buf, sizeof buf, "%s/.cache/mochijitty", e);
+        if (n > 0 && (size_t)n < sizeof buf) return buf;
+    }
+    e = getenv("TMPDIR");
+    if (e && *e) {
+        n = snprintf(buf, sizeof buf, "%s/mochijitty-cache", e);
+        if (n > 0 && (size_t)n < sizeof buf) return buf;
+    }
+#endif
+    return ".mochijitty-cache";
 }
 
 /* ---- filesystem ---- */
@@ -165,16 +225,26 @@ int mj_spawn_capture(char *const argv[], const char *logpath)
         return code == 0 ? 0 : 1;
     }
 #else
-    char cmd[2048];
-    size_t i;
-    int n = snprintf(cmd, sizeof cmd, "%s", argv[0]);
-
-    for (i = 1; n > 0 && (size_t)n < sizeof cmd && argv[i]; i++)
-        n += snprintf(cmd + n, sizeof cmd - (size_t)n, " \"%s\"", argv[i]);
-    if (n < 0 || (size_t)n >= sizeof cmd) return -1;
-    n += snprintf(cmd + n, sizeof cmd - (size_t)n, " 2> \"%s\"", logpath);
-    if (n < 0 || (size_t)n >= sizeof cmd) return -1;
-    return system(cmd) == 0 ? 0 : 1;
+    /* fork/execvp directly: no shell, so compiler paths and arguments
+     * containing spaces or quotes survive on Linux/macOS/BSD. */
+    pid_t pid;
+    int status;
+    pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        int log = open(logpath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (log >= 0) {
+            dup2(log, STDOUT_FILENO);
+            dup2(log, STDERR_FILENO);
+            if (log > STDERR_FILENO) close(log);
+        }
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return -1;
+    }
+    return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : 1;
 #endif
 }
 
@@ -251,6 +321,9 @@ static void mj_keep_raw(void *entry, void *base)
 
 static void mj_free_exec(void *base, size_t len)
 {
+#if defined(__APPLE__)
+    pthread_jit_write_protect_np(1);
+#endif
 #ifdef _WIN32
     (void)len;
     VirtualFree(base, 0, MEM_RELEASE);
@@ -314,7 +387,7 @@ void *mj_load_raw(const void *code, size_t code_len,
 #else
     {
         void *m = mmap(NULL, code_len, PROT_READ | PROT_WRITE | PROT_EXEC,
-                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                       MAP_PRIVATE | MJ_MAP_ANON | MJ_MAP_JIT, -1, 0);
         mem = (m == MAP_FAILED) ? NULL : (unsigned char *)m;
     }
 #endif
@@ -322,6 +395,11 @@ void *mj_load_raw(const void *code, size_t code_len,
         if (err && errsz) snprintf(err, errsz, "raw: cannot allocate executable memory");
         return NULL;
     }
+#if defined(__APPLE__)
+    /* Apple Silicon W^X: MAP_JIT pages need the write-protect toggle
+     * around every write (no-op on Intel macOS). */
+    pthread_jit_write_protect_np(0);
+#endif
     memcpy(mem, code, code_len);
 
     r = (const unsigned char *)reloc;
@@ -360,6 +438,10 @@ void *mj_load_raw(const void *code, size_t code_len,
         memcpy(mem + off, &patch, 4);
     }
 
+#if defined(__APPLE__)
+    pthread_jit_write_protect_np(1);
+    __builtin___clear_cache((char *)mem, (char *)mem + code_len);
+#endif
     mj_keep_raw(mem + entry_off, mem);
     return mem + entry_off;
 }

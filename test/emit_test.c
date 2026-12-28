@@ -1,17 +1,33 @@
 /* emit_test.c - assert-based checks for the C99 emit/load path. */
+#include "mj_platform.h"
 #include "mj_emit.h"
 #include "mochijitty.h"
 
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 
 #ifdef _WIN32
 #  include <windows.h>
 #endif
 
-#define CACHE_DIR "C:/Users/ADMINI~1/AppData/Local/Temp/opencode/mjit/emitcache"
+
+/* Portable scratch dir: MJ_TEST_CACHE_DIR, else TMPDIR/TEMP, else bin/. */
+static const char *mj_test_cache(const char *leaf)
+{
+    static char buf[1024];
+    const char *base = getenv("MJ_TEST_CACHE_DIR");
+    if (!base || !*base) base = getenv("TMPDIR");
+    if (!base || !*base) base = getenv("TEMP");
+    if (!base || !*base) base = "bin";
+    snprintf(buf, sizeof buf, "%s/mochijitty-test/%s", base, leaf);
+    return buf;
+}
+
+#define CACHE_DIR mj_test_cache("emitcache")
 
 static const char *TEST_SRC =
     "long long mj_test(long long n){ long long s=0; "
@@ -55,8 +71,8 @@ int main(void)
     assert(rc == MJ_OK);
     assert(entry != NULL);
     printf("PASS emit: %s\n", dll);
-    assert(mj_host_arch() == 1);
-    printf("PASS host arch x86_64, cpu flags 0x%x\n", mj_host_cpu_flags());
+    assert(mj_host_arch() >= 1 && mj_host_arch() <= 4);
+    printf("PASS host arch %d, cpu flags 0x%x\n", mj_host_arch(), mj_host_cpu_flags());
 
     fn = (sum_fn)entry;
     assert(fn(1000) == 500500);

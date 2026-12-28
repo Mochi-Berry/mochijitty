@@ -22,7 +22,11 @@
 #  include <windows.h>
 #  define MJ_EXT ".dll"
 #else
-#  define MJ_EXT ".so"
+#  if defined(__APPLE__)
+#    define MJ_EXT ".dylib"
+#  else
+#    define MJ_EXT ".so"
+#  endif
 #endif
 
 static int fails;

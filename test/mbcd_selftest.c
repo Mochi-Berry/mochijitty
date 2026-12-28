@@ -77,8 +77,15 @@ static int count_cb(const MbcdEntry *e, void *ud)
 
 int main(void)
 {
-    const char *dir = "C:/Users/ADMINI~1/AppData/Local/Temp/opencode/mjit";
-    const char *path = "C:/Users/ADMINI~1/AppData/Local/Temp/opencode/mjit/mbcd_selftest.mbcd";
+    static char dirbuf[1024], pathbuf[1088];
+    const char *base = getenv("MJ_TEST_CACHE_DIR");
+    const char *dir, *path;
+    if (!base || !*base) base = getenv("TMPDIR");
+    if (!base || !*base) base = getenv("TEMP");
+    if (!base || !*base) base = "bin";
+    snprintf(dirbuf, sizeof dirbuf, "%s/mochijitty-test", base);
+    snprintf(pathbuf, sizeof pathbuf, "%s/mbcd_selftest.mbcd", dirbuf);
+    dir = dirbuf; path = pathbuf;
     char err[256];
     Mbcd *m;
     MbcdEntry e, e2, out;

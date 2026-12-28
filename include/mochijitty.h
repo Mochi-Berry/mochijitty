@@ -102,7 +102,7 @@ typedef enum MjStatus {
 } MjStatus;
 
 typedef struct MjOptions {
-    const char *cache_dir;  /* where mochijit-<arch>.mbcd lives; NULL = "."  */
+    const char *cache_dir;  /* where mochijit-<arch>.mbcd lives; NULL = MJ_CACHE_DIR or OS cache dir */
     const char *cc;         /* C compiler for the C99 path; NULL = "gcc"     */
     const char *cc_flags;   /* NULL = "-O3 -mavx2 -shared -fPIC"              */
     int jobs;               /* parallel compile slots; 0 = 1                 */

@@ -19,6 +19,11 @@ static int run_tool(const char *tool, const char *const argv[])
 }
 #endif
 
+#if defined(_WIN32)
+#  define MJ_RUN_GEN(name) "bin\\" name ".exe"
+#else
+#  define MJ_RUN_GEN(name) "./bin/" name ".exe"
+#endif
 #include "mochijitty.h"
 #include "mj_slice.h"
 
@@ -160,7 +165,7 @@ int main(void)
 #endif
             CHECK(sys == 0, "compile generated slice");
             if (sys == 0) {
-                sys = system("bin\\slice_gen.exe");
+                sys = system(MJ_RUN_GEN("slice_gen"));
                 CHECK(sys == 0, "run generated slice: st.s == 500500");
             }
         }
@@ -209,7 +214,7 @@ int main(void)
 #endif
             CHECK(sys == 0, "compile generated array slice");
             if (sys == 0) {
-                sys = system("bin\\arr_gen.exe");
+                sys = system(MJ_RUN_GEN("arr_gen"));
                 CHECK(sys == 0,
                       "run generated array slice: sum 1..1000 == 500500");
             }
@@ -263,7 +268,7 @@ int main(void)
 #endif
             CHECK(sys == 0, "compile generated affine slice");
             if (sys == 0) {
-                sys = system("bin\\aff_gen.exe");
+                sys = system(MJ_RUN_GEN("aff_gen"));
                 CHECK(sys == 0,
                       "run generated affine slice: matches reference loop");
             }
@@ -316,7 +321,7 @@ int main(void)
 #endif
             CHECK(sys == 0, "compile generated affine start-5 slice");
             if (sys == 0) {
-                sys = system("bin\\aff2_gen.exe");
+                sys = system(MJ_RUN_GEN("aff2_gen"));
                 CHECK(sys == 0,
                       "start-5 block matches reference loop (n < start too)");
             }
@@ -373,7 +378,7 @@ int main(void)
 #endif
             CHECK(sys == 0, "compile generated exclusive-bound slice");
             if (sys == 0) {
-                sys = system("bin\\aff3_gen.exe");
+                sys = system(MJ_RUN_GEN("aff3_gen"));
                 CHECK(sys == 0,
                       "exclusive-bound block matches reference (n = 0,1,8,1e5)");
             }
@@ -479,7 +484,7 @@ int main(void)
 #endif
                     CHECK(sys == 0, "compile affine fuzz unit");
                     if (sys == 0) {
-                        sys = system("bin\\aff_fuzz.exe");
+                        sys = system(MJ_RUN_GEN("aff_fuzz"));
                         CHECK(sys == 0,
                               "fuzz: 12 shapes x 13 bounds match reference");
                     }

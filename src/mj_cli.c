@@ -9,6 +9,7 @@
  *
  * The JS face (script/cli.js) shells out to this binary for `bake`.
  */
+#include "mj_platform.h"
 #include "mj_internal.h"
 #include "mj_emit.h"
 #include "mj_slice.h"
@@ -132,7 +133,7 @@ static int cmd_compile(int argc, char **argv)
     char *src = mj_read_file(srcp, &len);
     if (!src) { fprintf(stderr, "cannot read %s\n", srcp); return 2; }
     MjOptions opt = {0};
-    opt.cache_dir = cache ? cache : ".";
+    opt.cache_dir = cache; /* NULL = portable default cache dir */
     MjEngine *e = mj_new(&opt);
     char err[256] = {0};
     MjBlock *b = mj_compile_slice(e, src, srcp, block, (MjTier)tier, err,
@@ -302,7 +303,7 @@ static int cmd_bench(int argc, char **argv)
     if (!src) { fprintf(stderr, "cannot read %s\n", srcp); return 2; }
     double t_start = mj_now_ms();
     MjOptions opt = {0};
-    opt.cache_dir = cache ? cache : ".";
+    opt.cache_dir = cache; /* NULL = portable default cache dir */
     MjEngine *e = mj_new(&opt);
     char err[256] = {0};
     MjBlock *b = mj_compile_slice(e, src, srcp, atoi(block_s),

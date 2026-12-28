@@ -2,7 +2,7 @@
  * mj_emit.h - block -> C99 -> DLL/SO -> callable entry.
  *
  * The C99 emit path writes <cache_dir>/<tag>.c, compiles it to
- * <cache_dir>/<tag>.dll (.so elsewhere) and loads the entry symbol.
+ * <cache_dir>/<tag>.dll/.so/.dylib (per OS) and loads the entry symbol.
  * <tag> is expected to be a deterministic content hash of the C source and
  * the compiler flags, so one tag always names the same payload.
  */
