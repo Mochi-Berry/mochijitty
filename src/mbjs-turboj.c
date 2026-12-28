@@ -1121,12 +1121,24 @@ static void tj_binop(TJComp *c, char op)
         tj_test_rdx_rdx(c);
         tj_emit_jcc_label(c, 0x85, c->ldeopt); /* jnz deopt */
         break;
-    case '%':
+    case '%': {
+        int ok = tj_label_new(c);
         tj_emit_div_guard(c);
         tj_cqo(c);
         tj_idiv_rcx(c);
+        /* JS remainder keeps the dividend's sign: an exact division of
+         * a negative dividend is -0, which the integer lane cannot
+         * represent, so deopt. Remainder 0 with a != 0 implies q != 0,
+         * and sign(a) = sign(q) XOR sign(b): xor rcx,rax; js deopt. */
+        tj_test_rdx_rdx(c);
+        tj_emit_jcc_label(c, 0x85, ok); /* jnz ok */
+        tj_emit8(&c->code, 0x48); tj_emit8(&c->code, 0x31);
+        tj_emit8(&c->code, 0xC1);       /* xor rcx, rax */
+        tj_emit_jcc_label(c, 0x88, c->ldeopt); /* js deopt */
+        tj_label_define(c, ok);
         tj_mov_rax_rdx(c);
         break;
+    }
     case '&':
         tj_movsxd_rax_eax(c);
         tj_movsxd_rcx_ecx(c);
