@@ -247,6 +247,7 @@ typedef struct TJComp {
     TJDep deps[TJ_MAX_DEPS];
     int ndeps;
     char locals[TJ_MAX_LOCALS][40];
+    unsigned char local_const[TJ_MAX_LOCALS]; /* const decl: no writes */
 
     char self_name[40];
 
@@ -434,6 +435,7 @@ static int tj_local_add(TJComp *c, const char *name)
         return -1;
     }
     snprintf(c->locals[c->nlocals], sizeof(c->locals[0]), "%s", name);
+    c->local_const[c->nlocals] = 0;
     slot = c->nlocals++;
     if (c->nlocals > c->max_nlocals)
         c->max_nlocals = c->nlocals;
@@ -1523,6 +1525,8 @@ static int tj_parse_postfix(TJComp *c)
             break;
         if (slot < 0)
             return tj_fail(c, "++/-- needs an identifier");
+        if (c->local_const[slot])
+            return tj_fail(c, "assignment to const");
         c->p += 2;
         tj_pop_rax(c);
         c->depth--;
@@ -1579,6 +1583,8 @@ static int tj_parse_unary(TJComp *c)
         slot = tj_local_find(c, name);
         if (slot < 0)
             return tj_fail(c, "unknown identifier");
+        if (c->local_const[slot])
+            return tj_fail(c, "assignment to const");
         tj_load_slot(c, slot);
         if (inc)
             tj_add_rax_imm8(c, 1);
@@ -2089,6 +2095,13 @@ static int tj_parse_assign(TJComp *c)
     tj_ws(c);
     if (tj_ident(c, name, sizeof(name))) {
         int slot = tj_local_find(c, name);
+        if (slot >= 0 && c->local_const[slot]) {
+            const char *save2 = c->p;
+            char dummy;
+            if (tj_assign_op(c, &dummy))
+                return tj_fail(c, "assignment to const");
+            c->p = save2;
+        }
         if (slot >= 0 && tj_assign_op(c, &op)) {
             if (op == '=') {
                 int saved = c->cond_ctx;
@@ -2145,15 +2158,30 @@ static int tj_expr_discard(TJComp *c)
     return 1;
 }
 
+/* var/let/const declaration. let/const are accepted only in the shape
+ * where function-scoped slots are exact: a fresh name (no shadowing, no
+ * redeclaration, initializer cannot see the new binding, so no TDZ case)
+ * with an initializer. Anything else rejects and the interpreter owns it.
+ * const slots reject every later write at compile time. */
 static int tj_var_decl(TJComp *c, int need_semi)
 {
-    if (!tj_accept(c, "var"))
-        return tj_fail(c, "expected 'var'");
+    int is_lexical = 0, is_const = 0;
+    if (tj_accept(c, "var")) {
+    } else if (tj_accept(c, "let")) {
+        is_lexical = 1;
+    } else if (tj_accept(c, "const")) {
+        is_lexical = 1;
+        is_const = 1;
+    } else {
+        return tj_fail(c, "expected declaration");
+    }
     do {
         char name[40];
         int slot;
         if (!tj_ident(c, name, sizeof(name)))
             return tj_fail(c, "expected variable name");
+        if (is_lexical && tj_local_find(c, name) >= 0)
+            return tj_fail(c, "let/const shadowing outside subset");
         if (!tj_accept(c, "="))
             return tj_fail(c, "variable declaration needs an initializer");
         if (!tj_parse_assign(c))
@@ -2165,10 +2193,12 @@ static int tj_var_decl(TJComp *c, int need_semi)
         slot = tj_local_add(c, name);
         if (slot < 0)
             return 0;
+        if (is_const)
+            c->local_const[slot] = 1;
         tj_store_slot(c, slot);
     } while (tj_accept(c, ","));
     if (need_semi && !tj_accept(c, ";"))
-        return tj_fail(c, "expected ';' after var declaration");
+        return tj_fail(c, "expected ';' after declaration");
     return 1;
 }
 
@@ -2202,7 +2232,7 @@ static int tj_stmt(TJComp *c)
         }
         return 1;
     }
-    if (tj_tok(c, "var"))
+    if (tj_tok(c, "var") || tj_tok(c, "let") || tj_tok(c, "const"))
         return tj_var_decl(c, 1);
     if (tj_accept(c, "return")) {
         if (!tj_parse_assign(c))
@@ -2330,7 +2360,8 @@ static int tj_stmt(TJComp *c)
             return tj_fail(c, "expected '(' after for");
         if (tj_accept(c, ";")) {
             /* empty init */
-        } else if (tj_tok(c, "var")) {
+        } else if (tj_tok(c, "var") || tj_tok(c, "let") ||
+                   tj_tok(c, "const")) {
             if (!tj_var_decl(c, 0))
                 return 0;
             if (!tj_accept(c, ";"))
