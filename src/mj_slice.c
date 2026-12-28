@@ -573,12 +573,12 @@ int mj_extract_slice(const char *src, int block_id, char *out, size_t out_sz,
     if (mj_app(out, out_sz, &p, " };\n") < 0) goto toosmall;
 
     if (mj_app(out, out_sz, &p,
-               "long long mj_b%d(struct mj_st_%d *st) {\n",
+               "long long mj_b%d(struct mj_st_%d *restrict st) {\n",
                block_id, block_id) < 0)
         goto toosmall;
     for (k = 0; k < nfields; k++)
         if (mj_app(out, out_sz, &p, is_ptr[k]
-                       ? "  long long *%s = (long long *)st->%s;\n"
+                       ? "  long long *restrict %s = (long long *)st->%s;\n"
                        : "  long long %s = st->%s;\n",
                    names[k], names[k]) < 0)
             goto toosmall;

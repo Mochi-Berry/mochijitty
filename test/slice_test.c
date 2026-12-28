@@ -122,7 +122,7 @@ int main(void)
     rc = mj_extract_slice(SUM, 1, out, sizeof out, err, sizeof err);
     CHECK(rc == MJ_OK, "extract block 1 ok");
     CHECK(strstr(out, "struct mj_st_1") != NULL, "emit state struct");
-    CHECK(strstr(out, "long long mj_b1(struct mj_st_1 *st)") != NULL,
+    CHECK(strstr(out, "long long mj_b1(struct mj_st_1 *restrict st)") != NULL,
           "emit ABI function");
     CHECK(strstr(out, "for") != NULL, "emit loop text verbatim");
     CHECK(strstr(out, "long long i;") != NULL, "field i");

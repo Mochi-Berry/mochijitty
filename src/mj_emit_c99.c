@@ -29,6 +29,15 @@ static const char mj_prelude[] =
     "#define MJ_EXPORT __declspec(dllexport)\n"
     "#else\n"
     "#define MJ_EXPORT __attribute__((visibility(\"default\")))\n"
+    "#endif\n"
+    /* Portable C99 hot-path hints for emitted slices: restrict is C99,
+     * branch hints degrade to identity without GCC/Clang. No native asm. */
+    "#if defined(__GNUC__) || defined(__clang__)\n"
+    "#define MJ_LIKELY(x) __builtin_expect(!!(x),1)\n"
+    "#define MJ_UNLIKELY(x) __builtin_expect(!!(x),0)\n"
+    "#else\n"
+    "#define MJ_LIKELY(x) (x)\n"
+    "#define MJ_UNLIKELY(x) (x)\n"
     "#endif\n";
 
 static long long mj_mtime(const char *path)
@@ -71,7 +80,7 @@ static int mj_run_cc(const char *cpath, const char *dllpath,
     /* clang on Windows defaults to the MSVC target: -fPIC is rejected and
      * linking needs a toolchain. Ask for the mingw target instead; gcc keeps
      * the plain -fPIC path. */
-    char *argv[20];
+    char *argv[24];
     const char *cc = mj_cc_default();
     const char *base = strrchr(cc, '/');
     const char *bs = strrchr(cc, '\\');
@@ -114,8 +123,20 @@ static int mj_run_cc(const char *cpath, const char *dllpath,
     } else {
     argv[n++] = (char *)cc;
     argv[n++] = (char *)(pol && pol->opt ? pol->opt : "-O3");
-    for (i = 0; pol && i < pol->n_extra && i < 4; i++)
-        argv[n++] = (char *)pol->extra[i];
+    for (i = 0; pol && i < pol->n_extra && i < 5; i++) {
+        const char *fl = pol->extra[i];
+        /* ISA flags are x86-only and need runtime CPU support: passing
+         * -mavx2 on Apple Silicon/BSD-arm is a compile error, and on an
+         * x86 host without AVX2 it is an illegal instruction in the
+         * emitted slice. Drop it in both cases; the vectorizer flags
+         * that remain are arch-neutral. */
+        if (strcmp(fl, "-mavx2") == 0 &&
+            !(mj_host_cpu_flags() & 1))
+            continue;
+        argv[n++] = (char *)fl;
+    }
+    if (pol && pol->opt && strcmp(pol->opt, "-O3") == 0)
+        argv[n++] = "-fno-math-errno"; /* slices: no errno contract */
 #if defined(_WIN32)
     if (is_clang) argv[n++] = "--target=x86_64-w64-windows-gnu";
 #else

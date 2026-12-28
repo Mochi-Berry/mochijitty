@@ -46,7 +46,7 @@ int mj_emit_dll(const char *c_source, const char *entry_symbol,
  */
 typedef struct MjEmitPolicy {
     const char *opt;        /* "-O0" | "-O2" | "-O3"                          */
-    const char *extra[4];   /* NULL-terminated-ish extra flags (may be empty)  */
+    const char *extra[6];   /* NULL-terminated-ish extra flags (may be empty)  */
     int         n_extra;
     const char *name;       /* short label recorded in metadata / cache tag    */
 } MjEmitPolicy;

@@ -79,6 +79,7 @@ MjEngine *mj_new(const MjOptions *opts)
 {
     MjEngine *e = (MjEngine *)calloc(1, sizeof *e);
     if (!e) return NULL;
+    e->memo_idx = -1;
     if (opts) e->opt = *opts;
     if (!e->opt.cc) e->opt.cc = mj_cc_default();
     if (!e->opt.cache_dir) e->opt.cache_dir = mj_default_cache_dir();
@@ -121,11 +122,20 @@ int mj_cache_path(MjEngine *e, int arch, char *out, size_t out_sz)
 
 int mj_engine_find(MjEngine *e, uint64_t fn_hash, int block_id, int tier)
 {
-    for (int i = e->nblocks - 1; i >= 0; i--) {
+    int i = e->memo_idx;
+    if (i >= 0 && i < e->nblocks && e->memo_hash == fn_hash &&
+        e->memo_block == block_id && e->memo_tier == tier)
+        return i;
+    for (i = e->nblocks - 1; i >= 0; i--) {
         MjLoaded *b = &e->blocks[i];
         if (b->fn_hash == fn_hash && b->block_id == block_id &&
-            b->tier == tier)
+            b->tier == tier) {
+            e->memo_idx = i;
+            e->memo_hash = fn_hash;
+            e->memo_block = block_id;
+            e->memo_tier = tier;
             return i;
+        }
     }
     return -1;
 }

@@ -50,6 +50,13 @@ struct MjEngine {
     int       arch;                /* resolved MbcdArch           */
     MjLoaded  blocks[MJ_MAX_BLOCKS];
     int       nblocks;
+    /* Warm-path last-hit memo: tier-up/compile requests repeat the same
+     * (fn_hash, block, tier) key; blocks are append-only so the index
+     * stays valid for the engine lifetime. -1 = empty. */
+    int       memo_idx;
+    uint64_t  memo_hash;
+    int32_t   memo_block;
+    int       memo_tier;
     char      cache_dir[MJ_PATH_MAX];
     char      last_error[256];
 };

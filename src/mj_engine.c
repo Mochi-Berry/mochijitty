@@ -548,6 +548,33 @@ MjBlock *mj_compile_slice(MjEngine *e, const char *src, const char *name,
         return NULL;
     }
 
+    /* Warm path, internal tiers (0/1/1.5): a repeated request for the
+     * same block in this process reuses the RAM artifact instead of
+     * re-running affine detection / LLVM JIT / slot allocation. External
+     * tiers already had this via the table lookup below; internal tiers
+     * bypassed it and paid full compile cost on every tier-up request. */
+    if (tier == MJ_TIER_MOCHILLI || tier == MJ_TIER_VECTORJET1 ||
+        tier == MJ_TIER_MOCHILLVM) {
+        uint64_t wh = mbcd_hash(src, strlen(src));
+        int have = mj_engine_find(e, wh, block_id, (int)tier);
+        if (have >= 0) {
+            MjLoaded *b = &e->blocks[have];
+            MjBlock *out = (MjBlock *)calloc(1, sizeof *out);
+            if (!out) return NULL;
+            out->fn_hash = b->fn_hash;
+            out->block_id = b->block_id;
+            out->tier = b->tier;
+            out->kind = b->kind;
+            out->entry = (tier == MJ_TIER_MOCHILLI)
+                             ? (void *)mj_tier0_entry : b->entry;
+            snprintf(out->symbol, sizeof out->symbol, "%s", b->symbol);
+            snprintf(out->meta, sizeof out->meta, "%s", b->meta);
+            if (tier == MJ_TIER_MOCHILLI)
+                mj_tier0_select((int)(uintptr_t)b->entry);
+            return out;
+        }
+    }
+
     /* Tier 0 (MochiLLI) does not compile at all: it executes the block in
      * this process. Handled before any cache lookup so a tier-0 request can
      * never be satisfied by a compiled artifact from an older run. */
