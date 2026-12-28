@@ -362,30 +362,61 @@ static MjBlock *mj_tier0_run(MjEngine *e, const char *src, const char *name,
  */
 static long long mj_tier0_entry(long long *args, int nargs)
 {
+    /* Hot path (portable C99 "register machine"): every loop-carried value
+     * lives in a local the compiler keeps in a register; args[] is read
+     * once and written once. The previous form stored acc+idx to memory
+     * and re-tested loop.strict on EVERY iteration. Strict/non-strict are
+     * split outside the loop, and the affine recurrence is reassociated
+     * 8-wide exactly like the tier 2+ slice emitter (mj_emit_affine):
+     *   s8 = s*K^8 + i*A8 + B8   (unsigned wrap, defined)
+     * so the multiply and add dependency chains run in parallel instead
+     * of one serial chain. The 8-wide form is used only while the index
+     * fits 32 bits, matching the scalar form's (u & 0xFFFFFFFF) mask. */
     MjTier0Slot *s = g_t0_active;
-    long long n, a;
-    unsigned long long u, lim;
+    long long n;
+    unsigned long long u, lim, k, acc;
 
     if (!s || !args || s->nfields > nargs) return 0;
     n = args[s->bound_field];
-    a = args[s->acc_field];
+    acc = (unsigned long long)args[s->acc_field];
+    k = s->loop.k;
+    u = s->loop.start;
 
     if (n < 0) {                       /* negative bound: no iterations */
-        args[s->idx_field] = (long long)s->loop.start;
-        return a;
+        args[s->idx_field] = (long long)u;
+        return (long long)acc;
     }
     lim = (unsigned long long)n;
-    for (u = s->loop.start;
-         s->loop.strict ? (u < lim) : (u <= lim);
-         u++) {
-        /* same arithmetic as the emitted block (unsigned wrap), so tier 0 and
-         * tier 3+ agree bit-for-bit on overflow */
-        a = (long long)((unsigned long long)a * s->loop.k + (u & 0xFFFFFFFFu));
-        args[s->acc_field] = a;
-        args[s->idx_field] = (long long)u + 1;
+    if (lim <= 0xFFFFFFF0ULL) {
+        unsigned long long pw = 1, ka = 0, kb = 0, k8;
+        int e;
+        for (e = 0; e < 8; e++) {
+            ka += pw;
+            kb += (unsigned long long)(7 - e) * pw;
+            pw *= k;
+        }
+        k8 = pw;
+        if (s->loop.strict) {
+            for (; u + 8 <= lim; u += 8)
+                acc = acc * k8 + u * ka + kb;
+            for (; u < lim; u++)
+                acc = acc * k + u;
+        } else {
+            for (; u + 7 <= lim; u += 8)
+                acc = acc * k8 + u * ka + kb;
+            for (; u <= lim; u++)
+                acc = acc * k + u;
+        }
+    } else if (s->loop.strict) {
+        for (; u < lim; u++)
+            acc = acc * k + (u & 0xFFFFFFFFu);
+    } else {
+        for (; u <= lim; u++)
+            acc = acc * k + (u & 0xFFFFFFFFu);
     }
+    args[s->acc_field] = (long long)acc;
     args[s->idx_field] = (long long)(s->loop.strict ? lim : lim + 1);
-    return a;
+    return (long long)acc;
 }
 
 void mj_tier0_select(int slot)
