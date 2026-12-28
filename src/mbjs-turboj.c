@@ -236,6 +236,14 @@ typedef struct TJComp {
      * This keeps MBJSValue tag semantics exact without a full type system. */
     int cond_ctx;
 
+    /* >0 while parsing an operand whose value is added to / subtracted
+     * from an integer (right operand of +/-, RHS of +=/-=): the sign
+     * of a zero result is unobservable there (x + -0 == x), so the
+     * % -0 deopt is skipped. Cleared at assignment stores and calls,
+     * where the value can escape. This keeps `s += (-i) % 97` native
+     * at exact multiples. */
+    int zero_sign_dead;
+
     int nparams;
     int nlocals;
     int max_nlocals; /* high-water mark across inlined scopes */
@@ -1107,11 +1115,25 @@ static void tj_binop(TJComp *c, char op)
         tj_sub_rax_rcx(c);
         tj_emit_safe_range_check(c);
         break;
-    case '*':
+    case '*': {
+        int ok = tj_label_new(c);
+        if (!c->zero_sign_dead)
+            tj_mov_reg_rax(c, TJ_RDX);  /* save lhs sign for -0 check */
         tj_imul_rax_rcx(c);
         tj_emit_overflow_check(c);
+        if (!c->zero_sign_dead) {
+            /* 0 * negative (or negative * 0) is JS -0, unrepresentable
+             * in the integer lane: deopt unless zero sign is dead. */
+            tj_test_rax_rax(c);
+            tj_emit_jcc_label(c, 0x85, ok); /* jnz ok */
+            tj_emit8(&c->code, 0x48); tj_emit8(&c->code, 0x31);
+            tj_emit8(&c->code, 0xD1);       /* xor rcx, rdx */
+            tj_emit_jcc_label(c, 0x88, c->ldeopt); /* js deopt */
+            tj_label_define(c, ok);
+        }
         tj_emit_safe_range_check(c);
         break;
+    }
     case '/':
         tj_emit_div_guard(c);
         tj_cqo(c);
@@ -1120,6 +1142,15 @@ static void tj_binop(TJComp *c, char op)
          * fraction, so only exact integer divisions stay on the fast path. */
         tj_test_rdx_rdx(c);
         tj_emit_jcc_label(c, 0x85, c->ldeopt); /* jnz deopt */
+        if (!c->zero_sign_dead) {
+            /* 0 / negative is JS -0: deopt unless zero sign is dead. */
+            int ok = tj_label_new(c);
+            tj_test_rax_rax(c);
+            tj_emit_jcc_label(c, 0x85, ok); /* jnz ok */
+            tj_test_rcx_rcx(c);
+            tj_emit_jcc_label(c, 0x88, c->ldeopt); /* js deopt */
+            tj_label_define(c, ok);
+        }
         break;
     case '%': {
         int ok = tj_label_new(c);
@@ -1130,12 +1161,14 @@ static void tj_binop(TJComp *c, char op)
          * a negative dividend is -0, which the integer lane cannot
          * represent, so deopt. Remainder 0 with a != 0 implies q != 0,
          * and sign(a) = sign(q) XOR sign(b): xor rcx,rax; js deopt. */
-        tj_test_rdx_rdx(c);
-        tj_emit_jcc_label(c, 0x85, ok); /* jnz ok */
-        tj_emit8(&c->code, 0x48); tj_emit8(&c->code, 0x31);
-        tj_emit8(&c->code, 0xC1);       /* xor rcx, rax */
-        tj_emit_jcc_label(c, 0x88, c->ldeopt); /* js deopt */
-        tj_label_define(c, ok);
+        if (!c->zero_sign_dead) {
+            tj_test_rdx_rdx(c);
+            tj_emit_jcc_label(c, 0x85, ok); /* jnz ok */
+            tj_emit8(&c->code, 0x48); tj_emit8(&c->code, 0x31);
+            tj_emit8(&c->code, 0xC1);       /* xor rcx, rax */
+            tj_emit_jcc_label(c, 0x88, c->ldeopt); /* js deopt */
+            tj_label_define(c, ok);
+        }
         tj_mov_rax_rdx(c);
         break;
     }
@@ -1264,12 +1297,16 @@ static int tj_parse_call(TJComp *c)
     if (!tj_accept(c, ")")) {
         for (;;) {
             int saved = c->cond_ctx;
+            int saved_z = c->zero_sign_dead;
             c->cond_ctx = 0;
+            c->zero_sign_dead = 0; /* argument can escape into callee */
             if (!tj_parse_assign(c)) {
                 c->cond_ctx = saved;
+                c->zero_sign_dead = saved_z;
                 return 0;
             }
             c->cond_ctx = saved;
+            c->zero_sign_dead = saved_z;
             nargs++;
             if (tj_accept(c, ","))
                 continue;
@@ -1313,7 +1350,7 @@ static int tj_parse_inline_call(TJComp *c, const char *name)
     int clen = 0;
     const char *save_p;
     char save_self[40];
-    int save_scope, save_inline_ret, save_cond, save_nloops, save_nbrk;
+    int save_scope, save_inline_ret, save_cond, save_z, save_nloops, save_nbrk;
     int save_nlocals;
 
     if (c->inline_ret >= 0)
@@ -1323,12 +1360,16 @@ static int tj_parse_inline_call(TJComp *c, const char *name)
     if (!tj_accept(c, ")")) {
         for (;;) {
             int saved = c->cond_ctx;
+            int saved_z = c->zero_sign_dead;
             c->cond_ctx = 0;
+            c->zero_sign_dead = 0; /* argument can escape into callee */
             if (!tj_parse_assign(c)) {
                 c->cond_ctx = saved;
+                c->zero_sign_dead = saved_z;
                 return 0;
             }
             c->cond_ctx = saved;
+            c->zero_sign_dead = saved_z;
             nargs++;
             if (nargs > TJ_MAX_PARAMS)
                 return tj_fail(c, "too many call arguments");
@@ -1349,6 +1390,8 @@ static int tj_parse_inline_call(TJComp *c, const char *name)
     save_scope = c->scope_base;
     save_inline_ret = c->inline_ret;
     save_cond = c->cond_ctx;
+    save_z = c->zero_sign_dead;
+    c->zero_sign_dead = 0; /* helper body values can escape via return */
     save_nloops = c->nloops;
     save_nbrk = c->nbrk;
     save_nlocals = c->nlocals;
@@ -1454,6 +1497,7 @@ out:
     c->scope_base = save_scope;
     c->inline_ret = save_inline_ret;
     c->cond_ctx = save_cond;
+    c->zero_sign_dead = save_z;
     c->nloops = save_nloops;
     c->nbrk = save_nbrk;
     c->nlocals = save_nlocals;
@@ -1614,6 +1658,14 @@ static int tj_parse_unary(TJComp *c)
         tj_pop_rax(c);
         c->depth--;
         tj_neg_rax(c);
+        if (!c->zero_sign_dead) {
+            /* -(0) is JS -0: deopt unless zero sign is dead. */
+            int ok = tj_label_new(c);
+            tj_test_rax_rax(c);
+            tj_emit_jcc_label(c, 0x85, ok); /* jnz ok */
+            tj_emit_jcc_label(c, 0x84, c->ldeopt); /* jz deopt */
+            tj_label_define(c, ok);
+        }
         tj_emit_safe_range_check(c);
         tj_push_rax(c);
         c->depth++;
@@ -1667,8 +1719,18 @@ static int tj_parse_mul(TJComp *c)
         } else {
             break;
         }
-        if (!tj_parse_unary(c))
-            return 0;
+        {
+            /* x / -0 is -Infinity: zero sign of a divisor is observable
+             * even when the quotient itself is added to an integer. */
+            int saved_z = c->zero_sign_dead;
+            if (op == '/')
+                c->zero_sign_dead = 0;
+            if (!tj_parse_unary(c)) {
+                c->zero_sign_dead = saved_z;
+                return 0;
+            }
+            c->zero_sign_dead = saved_z;
+        }
         tj_binop(c, op);
         if (c->failed)
             return 0;
@@ -1711,8 +1773,12 @@ static int tj_parse_add(TJComp *c)
                 continue;
             }
         }
-        if (!tj_parse_mul(c))
+        c->zero_sign_dead++;
+        if (!tj_parse_mul(c)) {
+            c->zero_sign_dead--;
             return 0;
+        }
+        c->zero_sign_dead--;
         tj_binop(c, op);
         if (c->failed)
             return 0;
@@ -2117,12 +2183,16 @@ static int tj_parse_assign(TJComp *c)
         if (slot >= 0 && tj_assign_op(c, &op)) {
             if (op == '=') {
                 int saved = c->cond_ctx;
+                int saved_z = c->zero_sign_dead;
                 c->cond_ctx = 0;
+                c->zero_sign_dead = 0; /* stored value can escape */
                 if (!tj_parse_assign(c)) {
                     c->cond_ctx = saved;
+                    c->zero_sign_dead = saved_z;
                     return 0;
                 }
                 c->cond_ctx = saved;
+                c->zero_sign_dead = saved_z;
                 if (c->depth < 1)
                     return tj_fail(c, "internal stack underflow");
                 tj_pop_rax(c);
@@ -2137,12 +2207,19 @@ static int tj_parse_assign(TJComp *c)
             c->depth++;
             {
                 int saved = c->cond_ctx;
+                int saved_z = c->zero_sign_dead;
                 c->cond_ctx = 0;
+                /* s += e / s -= e: zero sign of e is unobservable.
+                 * Other compound ops store e's effect in a form where
+                 * it can escape (s *= -0), so clear there. */
+                c->zero_sign_dead = (op == '+' || op == '-') ? 1 : 0;
                 if (!tj_parse_assign(c)) {
                     c->cond_ctx = saved;
+                    c->zero_sign_dead = saved_z;
                     return 0;
                 }
                 c->cond_ctx = saved;
+                c->zero_sign_dead = saved_z;
             }
             tj_binop(c, op);
             if (c->failed)
