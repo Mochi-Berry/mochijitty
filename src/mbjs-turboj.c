@@ -27,6 +27,8 @@
  *   && || ?:   unary + - ! ~
  *   assignment = += -= *= /= %= &= |= ^= <<= >>= >>>=   ++ -- (identifiers)
  *   self recursion via the function name or arguments.callee(...)
+ *   strict-mode self tail calls (return f(...);) compile to a loop jump
+ *   back to the body (proper tail call, no native frame growth)
  *
  * Deliberately not supported yet: strings, objects, arrays, calls to other
  * functions, doubles, property access. Those need inline caches / type
@@ -294,6 +296,10 @@ typedef struct TJComp {
 
     int lret;
     int ldeopt;
+    int lbody;      /* body entry, after parameters are stored */
+    int ltail;      /* tail-loop cleanup (zero non-param locals) */
+    int strict;     /* strict mode: proper tail calls apply */
+    int has_tail_loop;
 
     /* Last setcc/movzx pair emitted for a condition compare, so an
      * immediately following test+jcc consumer can fuse into a direct
@@ -2339,6 +2345,121 @@ static int tj_var_decl(TJComp *c, int need_semi)
     return 1;
 }
 
+
+/* Scan ahead from just after "return": is this exactly `return self(...);`
+ * (or `return self(...) }` / ASI newline) with nothing after the call?
+ * Pure text scan with paren nesting, strings and comments skipped, so a
+ * following operator (`return self(x) + 1`) is never mistaken for a tail
+ * call. Returns 1 when the whole return expression is the self call. */
+static int tj_tail_call_ahead(TJComp *c)
+{
+    const char *p = c->p;
+    size_t n;
+    int depth = 0;
+    if (c->self_name[0] == '\0')
+        return 0;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
+        p++;
+    n = strlen(c->self_name);
+    if (strncmp(p, c->self_name, n) != 0 || tj_isid(p[n]))
+        return 0;
+    p += n;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
+        p++;
+    if (*p != '(')
+        return 0;
+    for (; *p; p++) {
+        if (*p == '"' || *p == '\'' || *p == '`') {
+            char q = *p++;
+            while (*p && *p != q) {
+                if (*p == '\\' && p[1])
+                    p++;
+                p++;
+            }
+            if (!*p)
+                return 0;
+        } else if (p[0] == '/' && p[1] == '/') {
+            while (*p && *p != '\n')
+                p++;
+            if (!*p)
+                return 0;
+        } else if (p[0] == '/' && p[1] == '*') {
+            p += 2;
+            while (*p && !(p[0] == '*' && p[1] == '/'))
+                p++;
+            if (!*p)
+                return 0;
+            p++;
+        } else if (*p == '(' || *p == '[' || *p == '{') {
+            depth++;
+        } else if (*p == ')' || *p == ']' || *p == '}') {
+            depth--;
+            if (depth == 0) {
+                if (*p != ')')
+                    return 0;
+                p++;
+                while (*p == ' ' || *p == '\t' || *p == '\r')
+                    p++;
+                /* ';', '}', newline (ASI) or end: pure tail call */
+                return *p == ';' || *p == '}' || *p == '\n' || *p == '\0';
+            }
+            if (depth < 0)
+                return 0;
+        }
+    }
+    return 0;
+}
+
+/* Compile `return self(args);` in strict mode as a proper tail call:
+ * evaluate every argument first (left to right, pushed), then move them
+ * into the parameter slots and jump back to the body. No native frame is
+ * pushed, so a strict tail-recursive loop runs in constant stack exactly
+ * like the interpreter trampoline, only native. Non-parameter locals are
+ * zeroed by the cleanup block in tj_finalize (fresh-frame semantics). */
+static int tj_parse_tail_call(TJComp *c)
+{
+    static const int temps[TJ_MAX_PARAMS] = { TJ_R8, TJ_R9, TJ_RCX, TJ_RDX };
+    char name[40];
+    int nargs = 0, i;
+
+    if (!tj_ident(c, name, sizeof(name)))
+        return tj_fail(c, "expected self name in tail call");
+    if (!tj_accept(c, "("))
+        return tj_fail(c, "expected '(' in tail call");
+    if (!tj_accept(c, ")")) {
+        for (;;) {
+            int saved = c->cond_ctx;
+            int saved_z = c->zero_sign_dead;
+            c->cond_ctx = 0;
+            c->zero_sign_dead = 0;
+            if (!tj_parse_assign(c)) {
+                c->cond_ctx = saved;
+                c->zero_sign_dead = saved_z;
+                return 0;
+            }
+            c->cond_ctx = saved;
+            c->zero_sign_dead = saved_z;
+            nargs++;
+            if (tj_accept(c, ","))
+                continue;
+            break;
+        }
+        if (!tj_accept(c, ")"))
+            return tj_fail(c, "expected ')' after tail call arguments");
+    }
+    if (nargs != c->nparams)
+        return tj_fail(c, "tail call argument count must match parameters");
+    tj_accept(c, ";");
+    for (i = nargs - 1; i >= 0; i--)
+        tj_pop_reg(c, temps[i]);
+    c->depth -= nargs;
+    for (i = 0; i < nargs; i++)
+        tj_store_param_reg(c, i, temps[i]);
+    c->has_tail_loop = 1;
+    tj_emit_jmp_label(c, c->ltail);
+    return 1;
+}
+
 static int tj_stmt(TJComp *c)
 {
     int base = c->depth;
@@ -2372,6 +2493,15 @@ static int tj_stmt(TJComp *c)
     if (tj_tok(c, "var") || tj_tok(c, "let") || tj_tok(c, "const"))
         return tj_var_decl(c, 1);
     if (tj_accept(c, "return")) {
+        if (c->strict && c->inline_ret < 0 &&
+            tj_local_find(c, c->self_name) < 0 &&
+            tj_tail_call_ahead(c)) {
+            if (!tj_parse_tail_call(c))
+                return 0;
+            if (c->depth != base)
+                return tj_fail(c, "inconsistent tail call");
+            return 1;
+        }
         if (!tj_parse_assign(c))
             return 0;
         if (c->depth != base + 1)
@@ -2827,6 +2957,22 @@ static int tj_parse_function_header(TJComp *c)
 
     tj_emit_prologue(c);
     tj_store_parameters(c);
+    tj_label_define(c, c->lbody);
+
+    /* A "use strict" directive prologue makes this function strict even
+     * when the caller did not tell us (direct mbjs_turbo_compile use). */
+    {
+        const char *save = c->p;
+        tj_ws(c);
+        if ((strncmp(c->p, "\"use strict\"", 12) == 0 ||
+             strncmp(c->p, "'use strict'", 12) == 0)) {
+            c->p += 12;
+            tj_accept(c, ";");
+            c->strict = 1;
+        } else {
+            c->p = save;
+        }
+    }
 
     while (!tj_accept(c, "}")) {
         if (!tj_stmt(c))
@@ -2849,6 +2995,24 @@ static int tj_finalize(TJComp *c)
 
     if (c->failed)
         return 0;
+
+    /* Tail-loop cleanup: zero every non-parameter local slot (fresh frame
+     * semantics for var/let/const slots, including ones declared after
+     * the tail call in source order), then jump back to the body. Only
+     * reached from a tail call; body fall-through jumps over it. */
+    if (c->has_tail_loop) {
+        int slot;
+        tj_emit_jmp_label(c, c->ldeopt);
+        tj_label_define(c, c->ltail);
+        if (c->max_nlocals > c->nparams) {
+            tj_emit8(&c->code, 0x48);
+            tj_emit8(&c->code, 0x31);
+            tj_emit8(&c->code, 0xC0); /* xor rax, rax */
+            for (slot = c->nparams; slot < c->max_nlocals; slot++)
+                tj_store_slot(c, slot);
+        }
+        tj_emit_jmp_label(c, c->lbody);
+    }
 
     /* All deopt jumps land here and leave the collision-free sentinel in
      * rax. Fall-through (JS returns undefined) takes the same path. */
@@ -3023,7 +3187,7 @@ static void tj_free_comp(TJComp *c)
 static MBJSTurboProgram *tj_compile_internal(const char *source, const char *name,
                                              char *err, size_t err_size,
                                              const char *(*resolve)(void *, const char *, int *),
-                                             void *resolve_opaque)
+                                             void *resolve_opaque, int strict)
 {
     TJComp *c;
     MBJSTurboProgram *prog;
@@ -3057,6 +3221,9 @@ static MBJSTurboProgram *tj_compile_internal(const char *source, const char *nam
     c->resolve_opaque = resolve_opaque;
     c->lret = tj_label_new(c);
     c->ldeopt = tj_label_new(c);
+    c->lbody = tj_label_new(c);
+    c->ltail = tj_label_new(c);
+    c->strict = strict;
 
     if (c->failed || !tj_parse_function_header(c) || !tj_finalize(c)) {
         if (err != NULL && err_size > 0)
@@ -3172,7 +3339,7 @@ static MBJSTurboProgram *tj_compile_internal(const char *source, const char *nam
 MBJSTurboProgram *mbjs_turbo_compile(const char *source, const char *name,
                                       char *err, size_t err_size)
 {
-    return tj_compile_internal(source, name, err, err_size, NULL, NULL);
+    return tj_compile_internal(source, name, err, err_size, NULL, NULL, 0);
 }
 
 int mbjs_turbo_available(void)
@@ -3366,6 +3533,7 @@ typedef struct TJWholeEntry {
     char *src;               /* NUL-terminated copy of the function source */
     int src_len;
     int nparams;
+    int strict;              /* strict mode (proper tail calls) */
     int state;               /* 0 = empty, 1 = compiled, 2 = compile failed */
     MBJSTurboProgram *prog;
 } TJWholeEntry;
@@ -3407,6 +3575,7 @@ int mbjs_turbo_whole_active(void)
 static const char *tj_fast_src;
 static int tj_fast_len;
 static int tj_fast_nparams;
+static int tj_fast_strict;
 static int tj_fast_hard;               /* 1 when the cached miss is permanent */
 static TJWholeEntry *tj_fast_entry;    /* NULL when the last lookup missed */
 
@@ -3415,7 +3584,7 @@ static TJWholeEntry *tj_fast_entry;    /* NULL when the last lookup missed */
  * too many deopts) so callers can stop probing it; *hard stays 0 for
  * temporary misses (table full, non-int args). */
 static TJWholeEntry *tj_whole_get(const char *src, int src_len, int nparams,
-                                  int *hard,
+                                  int strict, int *hard,
                                   const char *(*resolve)(void *, const char *, int *),
                                   void *resolve_opaque)
 {
@@ -3426,7 +3595,7 @@ static TJWholeEntry *tj_whole_get(const char *src, int src_len, int nparams,
      * a different function almost never shares all of them). This keeps the
      * per-call rejection path down to a few compares. */
     if (src == tj_fast_src && src_len == tj_fast_len &&
-        nparams == tj_fast_nparams &&
+        nparams == tj_fast_nparams && strict == tj_fast_strict &&
         (src_len < 4 ||
          *(const uint32_t *)(const void *)src ==
          *(const uint32_t *)(const void *)tj_fast_src)) {
@@ -3442,7 +3611,7 @@ static TJWholeEntry *tj_whole_get(const char *src, int src_len, int nparams,
             MBJSTurboProgram *p;
             tjerr[0] = 0;
             p = tj_compile_internal(src, "<whole>", tjerr, sizeof tjerr,
-                                    resolve, resolve_opaque);
+                                    resolve, resolve_opaque, strict);
             if (getenv("MBJS_TJ_TRACE") != NULL) {
                 if (p == NULL)
                     fprintf(stderr, "[turboj] reject: %s\n",
@@ -3458,22 +3627,26 @@ static TJWholeEntry *tj_whole_get(const char *src, int src_len, int nparams,
             e->src[src_len] = '\0';
             e->src_len = src_len;
             e->nparams = nparams;
+            e->strict = strict;
             e->prog = p;
             e->state = p ? 1 : 2;
             tj_fast_src = src;
             tj_fast_len = src_len;
             tj_fast_nparams = nparams;
+            tj_fast_strict = strict;
             tj_fast_entry = p ? e : NULL;
             tj_fast_hard = p ? 0 : 1;
             if (hard) *hard = p ? 0 : 1;
             return p ? e : NULL;
         }
         if (e->src_len == src_len && e->nparams == nparams &&
+            e->strict == strict &&
             memcmp(e->src, src, (size_t)src_len) == 0) {
             TJWholeEntry *hit = e->state == 1 ? e : NULL;
             tj_fast_src = src;
             tj_fast_len = src_len;
             tj_fast_nparams = nparams;
+            tj_fast_strict = strict;
             tj_fast_entry = hit;
             tj_fast_hard = e->state == 2 ? 1 : 0;
             if (hard) *hard = tj_fast_hard;
@@ -3541,8 +3714,8 @@ static const char *tj_resolve_global_cb(void *opaque, const char *name,
                                             out_len);
 }
 
-int mbjs_turbo_try_whole_call(MBJSContext *ctx, const char *source, int source_len,
-                              int nparams, MBJSValue this_val, int argc,
+int mbjs_turbo_try_whole_call2(MBJSContext *ctx, const char *source, int source_len,
+                              int nparams, int strict, MBJSValue this_val, int argc,
                               MBJSValueConst *argv, MBJSValue *out,
                               void **out_prog)
 {
@@ -3565,11 +3738,20 @@ int mbjs_turbo_try_whole_call(MBJSContext *ctx, const char *source, int source_l
     }
     if (nparams < 0 || nparams > TJ_MAX_PARAMS || argc < nparams)
         return 0;
-    e = tj_whole_get(source, source_len, nparams, &hard,
+    e = tj_whole_get(source, source_len, nparams, strict, &hard,
                      tj_resolve_global_cb, ctx);
     if (e == NULL) return hard ? 2 : 0;
     if (e->prog == NULL || e->prog->disabled) return 2;
     if (out_prog != NULL)
         *out_prog = e->prog;
     return mbjs_turbo_run_prog(ctx, e->prog, argc, argv, out);
+}
+
+int mbjs_turbo_try_whole_call(MBJSContext *ctx, const char *source, int source_len,
+                              int nparams, MBJSValue this_val, int argc,
+                              MBJSValueConst *argv, MBJSValue *out,
+                              void **out_prog)
+{
+    return mbjs_turbo_try_whole_call2(ctx, source, source_len, nparams, 0,
+                                      this_val, argc, argv, out, out_prog);
 }
