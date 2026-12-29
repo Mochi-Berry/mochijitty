@@ -16,9 +16,13 @@ export const Tier = Object.freeze({
   VECTORJET1: 2,
   LLVM1: 3,
   LLVM2: 4,
+  VECTORJET2: 4,
   VECTORJET: 6,
+  VECTORJET3: 6,
   MOCHITURBOJ: 8,
+  TURBOJET4: 8,
   TURBOJET: 10,
+  TURBOJET5: 10,
   MOCHITURBOJ_PGO: 12,
   AUTO: 14,
   // legacy aliases (pre-schema-3 names)
@@ -28,7 +32,49 @@ export const Tier = Object.freeze({
 });
 
 export function archName(n) {
-  return archNameOf(n);
+  return archNameOf(normalizeArch(n));
+}
+
+/* Canonical arch ids/names for MochiJitty-<arch>.mbcd. Accept the spellings
+ * people and toolchains actually use (Aarch64, arm64, amd64, riscv) and
+ * always emit x86_64 / aarch64 / riscv64 / arm. */
+export function normalizeArch(arch) {
+  if (typeof arch === "number") return arch;
+  const a = String(arch ?? "").trim().toLowerCase();
+  if (["x86_64", "x64", "amd64", "x86-64"].includes(a)) return 1;
+  if (["aarch64", "arm64"].includes(a)) return 2;
+  if (["riscv64", "riscv", "rv64"].includes(a)) return 3;
+  if (["arm", "armv7", "armhf"].includes(a)) return 4;
+  const id = Number(Object.keys(ARCH_NAMES).find((k) => ARCH_NAMES[k] === a));
+  return id || 0;
+}
+export function mbcdFileName(arch) {
+  return "MochiJitty-" + archName(arch) + ".mbcd";
+}
+function hostOs() {
+  return process.platform === "win32" ? "windows"
+    : process.platform === "darwin" ? "darwin"
+    : process.platform === "linux" ? "linux" : "posix";
+}
+function targetOs(target) {
+  if (!target) return hostOs();
+  if (target.includes("windows") || target.includes("mingw")) return "windows";
+  if (target.includes("darwin") || target.includes("apple")) return "darwin";
+  if (target.includes("linux")) return "linux";
+  return "posix";
+}
+function ccBase(cc) {
+  return String(cc).split(/[\\/]/).pop().replace(/\.exe$/i, "");
+}
+function ccAbi(cc, os) {
+  const b = ccBase(cc).toLowerCase();
+  if (b === "cl" || b.includes("msvc")) return "msvc";
+  return os === "windows" ? "mingw" : "posix-cc";
+}
+const EXTERNAL_TIERS = new Set([Tier.VECTORJET2, Tier.VECTORJET, Tier.MOCHITURBOJ, Tier.TURBOJET, Tier.MOCHITURBOJ_PGO]);
+function requireExternalTier(tier, what) {
+  if (!EXTERNAL_TIERS.has(tier))
+    throw new Error(what + ": tier value " + tier + " is not an external .mbcd tier (use Tier.VECTORJET2=4, VECTORJET=6, MOCHITURBOJ=8, TURBOJET=10)");
 }
 
 function hostArch() {
@@ -47,9 +93,8 @@ function hostArch() {
 }
 
 export function cachePath(dir, arch) {
-  const name = typeof arch === "number" ? archName(arch) : String(arch);
   const base = String(dir ?? ".").replace(/[\\/]+$/, "") || ".";
-  return base + "/mochijit-" + name + ".mbcd";
+  return base + "/" + mbcdFileName(arch ?? hostArch());
 }
 
 function canonicalSource(src) {
@@ -228,6 +273,16 @@ export function lookupCache(reader, src, blockId = 0, tier = 0) {
   return reader.find(fnv1a64(String(src)), blockId, tier);
 }
 
+function findTool(candidates) {
+  for (const c of candidates) {
+    if (c.includes("/") || c.includes("\\")) { if (existsSync(c)) return c; continue; }
+    for (const dir of String(process.env.PATH || "").split(process.platform === "win32" ? ";" : ":")) {
+      if (dir && existsSync(join(dir, c))) return c;
+    }
+  }
+  return candidates[0];
+}
+
 function nativePath() {
   return join(ROOT, "bin", process.platform === "win32" ? "mochijitty_native.exe" : "mochijitty_native");
 }
@@ -284,6 +339,7 @@ export async function bakeBlocks(opts = {}) {
     throw new Error("bakeBlocks: an existing --src file is required");
   const blocks = (opts.blocks && opts.blocks.length ? opts.blocks : [1]).map(Number);
   const tier = Number(opts.tier ?? 6);
+  requireExternalTier(tier, "bakeBlocks");
   const jobs = Math.max(1, Math.min(Number(opts.jobs ?? blocks.length), blocks.length));
   const workRoot = opts.workDir || join(tmpdir(), "mochijitty-bake-" + process.pid + "-" + Date.now());
   mkdirSync(workRoot, { recursive: true });
@@ -321,14 +377,19 @@ export async function bakeBlocks(opts = {}) {
       entries.push({ ...e, code: s.code, meta: s.meta });
     }
   }
-  const outPath = opts.out || join(workRoot, "merged.mbcd");
+  const outPath = opts.out || join(workRoot, mbcdFileName(arch));
   exportCache(entries, outPath, { arch, cap: Math.max(16, entries.length) });
-  return { out: outPath, blocks: produced.map((p) => p.block), entries: entries.length, jobs };
+  return { out: outPath, arch: archName(arch), schema: Number(MBCD_SCHEMA_ID), blocks: produced.map((p) => p.block), entries: entries.length, jobs };
 }
 
 export function exportCache(entries, path, opts = {}) {
   const list = entries || [];
-  const arch = opts.arch ?? list.find((e) => e && e.arch !== undefined)?.arch ?? hostArch();
+  const arch = normalizeArch(opts.arch ?? list.find((e) => e && e.arch !== undefined)?.arch ?? hostArch());
+  for (const e of list) {
+    if (e && e.arch !== undefined && normalizeArch(e.arch) !== arch)
+      throw new Error("exportCache: entry arch " + e.arch + " does not match dictionary arch " + archName(arch));
+    if (e && e.tier !== undefined) requireExternalTier(Number(e.tier), "exportCache");
+  }
   const writer = new MbcdWriter({ arch, buildId: opts.buildId ?? MBCD_SCHEMA_ID, cap: opts.cap ?? Math.max(16, list.length) });
   for (const e of list) writer.put(e);
   const buf = writer.toBuffer();
@@ -349,12 +410,11 @@ export function crossBake(opts = {}) {
   const target = opts.target;
   if (!target) throw new Error("crossBake: --target TRIPLE is required (e.g. aarch64-linux-gnu)");
   const cc = opts.cc || "clang";
-  const objcopy = opts.objcopy || "llvm-objcopy";
+  const objcopy = opts.objcopy || findTool(["llvm-objcopy", "llvm-objcopy-23", "llvm-objcopy-22", "llvm-objcopy-21", "llvm-objcopy-20", "llvm-objcopy-19", "llvm-objcopy-18", "objcopy"]);
   const blocks = (opts.blocks && opts.blocks.length ? opts.blocks : [1]).map(Number);
   const tier = Number(opts.tier ?? 6);
-  const arch = typeof opts.arch === "number"
-    ? opts.arch
-    : Object.keys(ARCH_NAMES).find((k) => ARCH_NAMES[k] === String(opts.arch ?? "aarch64")) ?? 2;
+  requireExternalTier(tier, "crossBake");
+  const arch = normalizeArch(opts.arch ?? "aarch64") || 2;
   const workRoot = opts.workDir || join(tmpdir(), "mochijitty-cross-" + process.pid + "-" + Date.now());
   mkdirSync(workRoot, { recursive: true });
   const fnHash = fnv1a64(readFileSync(srcPath, "utf8"));
@@ -380,12 +440,14 @@ export function crossBake(opts = {}) {
       fnHash, blockId: block, tier, kind: 0,
       code: readFileSync(binPath),
       meta: { name: opts.name || "slice", block, tier,
-              arch: archNameOf(arch), entry_off: 0, symbols: [] },
+              arch: archNameOf(arch), os: targetOs(target),
+              abi: ccAbi(cc, targetOs(target)), cc: ccBase(cc),
+              schema: Number(MBCD_SCHEMA_ID), entry_off: 0, symbols: [] },
     });
   }
-  const outPath = opts.out || join(workRoot, "merged.mbcd");
+  const outPath = opts.out || join(workRoot, mbcdFileName(arch));
   exportCache(entries, outPath, { arch, cap: Math.max(16, entries.length) });
-  return { out: outPath, arch: archNameOf(arch), target, blocks, entries: entries.length };
+  return { out: outPath, arch: archNameOf(arch), schema: Number(MBCD_SCHEMA_ID), target, blocks, entries: entries.length };
 }
 
 /* Shared-library bake: slice one block with the native compiler, compile the
@@ -403,9 +465,12 @@ export function bakeShared(opts = {}) {
   const cc = opts.cc || (target ? "clang" : process.platform === "win32" ? "gcc" : "cc");
   const blocks = (opts.blocks && opts.blocks.length ? opts.blocks : [1]).map(Number);
   const tier = Number(opts.tier ?? 6);
-  const arch = typeof opts.arch === "number"
-    ? opts.arch
-    : Object.keys(ARCH_NAMES).find((k) => ARCH_NAMES[k] === String(opts.arch ?? "x86_64")) ?? 1;
+  requireExternalTier(tier, "bakeShared");
+  const arch = normalizeArch(opts.arch ??
+    (target.startsWith("aarch64") || target.startsWith("arm64") ? "aarch64"
+     : target.startsWith("riscv64") ? "riscv64"
+     : target.startsWith("arm") ? "arm"
+     : target ? "x86_64" : hostArch())) || hostArch();
   const workRoot = opts.workDir || join(tmpdir(), "mochijitty-shared-" + process.pid + "-" + Date.now());
   mkdirSync(workRoot, { recursive: true });
   const fnHash = fnv1a64(readFileSync(srcPath, "utf8"));
@@ -423,12 +488,24 @@ export function bakeShared(opts = {}) {
     const kind = ext === ".dll" ? 1 : ext === ".dylib" ? 3 : 2;
     const libPath = join(workRoot, "b" + block + ext);
     const winHost = !target && process.platform === "win32";
+    /* Same per-tier policy as the native emitter, so a shared tier 2..5
+     * dictionary is not four copies of one -O3 payload. -mavx2 only for
+     * x86_64 targets; cpuFeatures records the requirement for loaders. */
+    const policy = {
+      4: ["-ftree-vectorize", "-funroll-loops", "-ftree-slp-vectorize"],
+      6: ["-ftree-vectorize", "-funroll-loops", "-ftree-slp-vectorize", "-fpeel-loops"],
+      8: [],
+      10: ["-funroll-loops"],
+      12: ["-funroll-loops", "-fpeel-loops", "-fomit-frame-pointer"],
+    }[tier] || [];
+    const avx2 = arch === 1 ? ["-mavx2"] : [];
+    const opt = ["-O3", "-fno-math-errno", ...avx2, ...policy];
     const args = target
-      ? ["--target=" + target, "-O3", "-shared", "-fPIC", "-fuse-ld=lld", "-nostdlib",
+      ? ["--target=" + target, ...opt, "-shared", "-fPIC", "-fuse-ld=lld", "-nostdlib",
          cPath, "-o", libPath]
       : winHost
-        ? ["-O3", "-shared", "-Wl,--export-all-symbols", cPath, "-o", libPath]
-        : ["-O3", "-shared", "-fPIC", "-rdynamic", cPath, "-o", libPath];
+        ? [...opt, "-shared", "-Wl,--export-all-symbols", cPath, "-o", libPath]
+        : [...opt, "-shared", "-fPIC", "-rdynamic", cPath, "-o", libPath];
     /* clang on Windows defaults to the MSVC target: ask for mingw instead. */
     if (winHost && /clang/.test(cc)) args.unshift("--target=x86_64-w64-windows-gnu");
     const c = spawnSync(cc, args, { encoding: "utf8" });
@@ -436,13 +513,16 @@ export function bakeShared(opts = {}) {
       throw new Error(cc + " failed for block " + block + ": " + (c.stderr || c.stdout));
     entries.push({
       fnHash, blockId: block, tier, kind,
+      flags: arch === 1 ? 1 : 0, cpuFeatures: arch === 1 ? 1 : 0,
       code: readFileSync(libPath),
       meta: { name: opts.name || "slice", block, tier,
-              arch: archNameOf(arch), entry: "mj_b" + block },
+              arch: archNameOf(arch), os: targetOs(target),
+              abi: ccAbi(cc, targetOs(target)), cc: ccBase(cc),
+              schema: Number(MBCD_SCHEMA_ID), entry: "mj_b" + block },
     });
   }
-  const outPath = opts.out || join(workRoot, "shared.mbcd");
+  const outPath = opts.out || join(workRoot, mbcdFileName(arch));
   exportCache(entries, outPath, { arch, cap: Math.max(16, entries.length) });
-  return { out: outPath, arch: archNameOf(arch), target: target || "host",
+  return { out: outPath, arch: archNameOf(arch), schema: Number(MBCD_SCHEMA_ID), target: target || "host",
            blocks, entries: entries.length, kinds: entries.map((e) => e.kind) };
 }

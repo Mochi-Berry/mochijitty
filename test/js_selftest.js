@@ -3,13 +3,12 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, writeFileSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { crc32, fnv1a64, MbcdReader, MbcdWriter } from "../script/mbcd.js";
+import { crc32, fnv1a64, MbcdReader, MbcdWriter, MBCD_SCHEMA_ID } from "../script/mbcd.js";
 import { cachePath, registerSource } from "../script/index.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const CLI = join(HERE, "..", "script", "cli.js");
 import { tmpdir } from "node:os";
-import { join } from "node:path";
 const TMP = process.env.MJ_TEST_CACHE_DIR
   ? join(process.env.MJ_TEST_CACHE_DIR, "js")
   : join(tmpdir(), "mochijitty-test", "js");
@@ -103,8 +102,12 @@ test("registerSource counts blocks", () => {
 });
 
 test("cachePath naming", () => {
-  assert.equal(cachePath("/tmp/c", "x86_64"), "/tmp/c/mochijit-x86_64.mbcd");
-  assert.equal(cachePath("/tmp/c/", 1), "/tmp/c/mochijit-x86_64.mbcd");
+  assert.equal(cachePath("/tmp/c", "x86_64"), "/tmp/c/MochiJitty-x86_64.mbcd");
+  assert.equal(cachePath("/tmp/c/", 1), "/tmp/c/MochiJitty-x86_64.mbcd");
+  assert.equal(cachePath("/tmp/c", "Aarch64"), "/tmp/c/MochiJitty-aarch64.mbcd");
+  assert.equal(cachePath("/tmp/c", "riscv"), "/tmp/c/MochiJitty-riscv64.mbcd");
+  assert.equal(MBCD_SCHEMA_ID, 4n);
+  assert.equal(new MbcdWriter({ arch: 2 }).buildId, 4n);
 });
 
 test("CLI info on a temp file", () => {

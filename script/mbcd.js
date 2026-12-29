@@ -4,10 +4,10 @@ const ENTRY_SIZE = 48;
 const VERSION = 2;
 const INDEX_OFF = BANNER_SIZE + HEADER_SIZE;
 
-// Field-schema fingerprint, matching the C side (MJ_DICT_SCHEMA_ID = 2u).
+// Field-schema fingerprint, matching the C side (MJ_DICT_SCHEMA_ID = 4u).
 // A dictionary must be stamped with the schema its field meanings belong to;
 // otherwise the C engine refuses it rather than misreading the tier numbers.
-export const MBCD_SCHEMA_ID = 2n;
+export const MBCD_SCHEMA_ID = 4n;
 
 export const ARCH_NAMES = Object.freeze({
   1: "x86_64",

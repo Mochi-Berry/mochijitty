@@ -59,8 +59,8 @@ static long long call_add2(void *entry)
  * Hot test: consume a dictionary baked by mochibake (JS), not by this file:
  *
  *   node script/cli.js bake --src test/hot_loop.js --tier 3 --block 1 \
- *        --shared --out bin/mochijit-x86_64.mbcd
- *   bin/cache_test.exe bin/mochijit-x86_64.mbcd
+ *        --shared --out bin/MochiJitty-x86_64.mbcd
+ *   bin/cache_test.exe bin/MochiJitty-x86_64.mbcd
  *
  * Proves the JS writer and the C reader agree: the baked DLL/SO is loaded
  * through the engine and its mj_b1 symbol is called.

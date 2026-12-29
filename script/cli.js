@@ -4,7 +4,7 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
-import { archName, bakeBlocks, bakeShared, crossBake, exportCache, loadCache, registerSource } from "./index.js";
+import { archName, bakeBlocks, bakeShared, cachePath, crossBake, exportCache, loadCache, normalizeArch, registerSource } from "./index.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, "..");
@@ -80,12 +80,21 @@ function cmdInfo(args) {
   process.stdout.write(JSON.stringify(infoOf(loadCache(opts.mbcd)), null, 2) + "\n");
 }
 
+/* CLI tiers are human tier numbers (2, 3, 4, 5); stored .mbcd tier values
+ * are tier*2 (4, 6, 8, 10) so 1.5 fits. Convert once, here. */
+function tierValue(v) {
+  const t = Number(v ?? 3);
+  const map = { "0": 0, "1": 2, "1.5": 3, "2": 4, "3": 6, "4": 8, "5": 10, "6": 12, "7": 14 };
+  if (!(String(t) in map)) throw new Error("invalid tier " + v + " (use 0, 1, 1.5, 2, 3, 4, 5, 6, 7)");
+  return map[String(t)];
+}
+
 function cmdSlice(args) {
   const { opts } = parseArgs(args);
   if (!opts.mbcd) throw new Error("slice needs --mbcd FILE");
   if (!opts.fn) throw new Error("slice needs --fn HEX");
   const reader = loadCache(opts.mbcd);
-  const r = reader.slice({ fnHash: opts.fn, blockId: Number(opts.block ?? 0), tier: Number(opts.tier ?? 0) });
+  const r = reader.slice({ fnHash: opts.fn, blockId: Number(opts.block ?? 0), tier: tierValue(opts.tier ?? 3) });
   process.stdout.write(
     JSON.stringify(
       {
@@ -105,8 +114,17 @@ function cmdSlice(args) {
 
 async function cmdBake(args) {
   const { opts, flags } = parseArgs(args);
-  if (!opts.src || opts.tier === undefined || !opts.out) {
-    throw new Error("bake needs --src FILE --tier T --out FILE.mbcd (with --block N or --blocks 1,2,3)");
+  if (!opts.src || opts.tier === undefined) {
+    throw new Error("bake needs --src FILE --tier T [--out FILE.mbcd] (with --block N or --blocks 1,2,3)");
+  }
+  if (!opts.out) {
+    const arch = normalizeArch(opts.arch ??
+      (opts.target?.startsWith("aarch64") ? "aarch64"
+       : opts.target?.startsWith("riscv64") ? "riscv64"
+       : opts.target?.startsWith("arm") ? "arm"
+       : process.arch === "arm64" ? "aarch64"
+       : process.arch === "riscv64" ? "riscv64" : "x86_64"));
+    opts.out = cachePath(".", arch);
   }
   const blocks = opts.blocks
     ? String(opts.blocks).split(",").map(Number)
@@ -115,7 +133,7 @@ async function cmdBake(args) {
     ? bakeShared({
         src: opts.src,
         blocks,
-        tier: Number(opts.tier),
+        tier: tierValue(opts.tier),
         arch: opts.arch,
         target: opts.target,
         cc: opts.cc,
@@ -125,7 +143,7 @@ async function cmdBake(args) {
     ? crossBake({
         src: opts.src,
         blocks,
-        tier: Number(opts.tier),
+        tier: tierValue(opts.tier),
         arch: opts.arch ?? "aarch64",
         target: opts.target ?? "aarch64-linux-gnu",
         cc: opts.cc,
@@ -135,7 +153,7 @@ async function cmdBake(args) {
     : await bakeBlocks({
         src: opts.src,
         blocks,
-        tier: Number(opts.tier),
+        tier: tierValue(opts.tier),
         jobs: Number(opts.jobs ?? blocks.length),
         out: opts.out,
       });
@@ -220,7 +238,7 @@ function usage() {
     "  register --src FILE [--json]                          block table of a source",
     "  info --mbcd FILE                                      arch, count, entries",
     "  slice --mbcd FILE --fn HEX --block N --tier T [--out FILE]",
-    "  bake --src FILE --tier T --out FILE.mbcd [--block N | --blocks 1,2,3] [--jobs J]",
+    "  bake --src FILE --tier T [--out MochiJitty-<arch>.mbcd] [--block N | --blocks 1,2,3] [--jobs J]",
     "       [--arch aarch64 --target TRIPLE --cc CLANG --objcopy OBJCOPY]  cross bake",
     "       [--shared]  bake a shared library (DLL/SO/DYLIB) into the dictionary",
     "  mcp                                                   JSON-RPC 2.0 over stdin/stdout",

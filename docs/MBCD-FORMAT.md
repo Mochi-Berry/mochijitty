@@ -102,8 +102,17 @@ returns it as a C string, JS readers use exactly `meta_len` bytes.
 
 ## Naming
 
-`mochijit-<arch>.mbcd` with arch in `{x86_64, aarch64, riscv64, arm}`. A file
+`MochiJitty-<arch>.mbcd` with arch in `{x86_64, aarch64, riscv64, arm}`
+(aliases `Aarch64`/`arm64`/`amd64`/`riscv` normalize to those names). A file
 is arch-specific: the header records it and the loader rejects a mismatch.
+Legacy `mochijit-<arch>.mbcd` files load as a warm-start fallback only.
+Sharing: copy the file to another process/machine with the same arch+OS;
+tier 2-5 entries (stored tier values 4, 6, 8, 10) load without recompiling.
+Before executing a slice the loader validates dictionary schema
+(`build_id` = 4, written identically by the C and JS/mochibake writers),
+arch, payload kind vs OS (DLL/SO/DYLIB), entry metadata arch/os/compiler
+ABI (`posix-cc` vs `mingw` vs `msvc`), CPU feature requirements, and the
+per-entry CRC32.
 
 `mbcd_create()` creates the directories leading to the path before returning.
 A dictionary is frequently the first file written into a fresh cache

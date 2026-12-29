@@ -159,7 +159,7 @@ loader.
 See `MBCD-FORMAT.md`. One file per arch:
 
 ```
-mochijit-x86_64.mbcd  mochijit-aarch64.mbcd  mochijit-riscv64.mbcd
+MochiJitty-x86_64.mbcd  MochiJitty-aarch64.mbcd  MochiJitty-riscv64.mbcd
 ```
 
 Key: `(fn_hash, block_id, tier)`. The payload is either raw position
@@ -202,7 +202,7 @@ that gap; tier 3 (vectorization) adds the rest. The benchmark
 
 Measured v0 result: the real slice path (scan -> extract -> C99 -> DLL ->
 `mj_entry`) runs the 1M sum loop in **0.068 ms** (best of 5, 1 ms budget) and
-reloads the same block from `mochijit-x86_64.mbcd` with the same result. The
+reloads the same block from `MochiJitty-x86_64.mbcd` with the same result. The
 emit-level test measures 0.076 ms for the same loop.
 
 This budget is for the supported subset. Calls, allocations, string/object
@@ -239,7 +239,7 @@ Each phase is independently verifiable with `test-turboj` plus
 - `mbcd.c`: full v1 format read/write/slice/verify (delegated + tested).
 - `mj_slice.c`: block scanner + slice signature extraction.
 - `mj_emit_c99.c`: block -> C99 -> DLL -> callable entry (auto-vectorizable).
-- `mj_cache.c`: dictionary load/export, `mochijit-<arch>.mbcd` naming.
+- `mj_cache.c`: dictionary load/export, `MochiJitty-<arch>.mbcd` naming.
 - `mj_mailard.c`: bridge to the Mailard C API (annotations, MLIR text).
 - `script/index.js`: JS face; `script/cli.js`: `mochijitty` CLI and `--mcp`.
 - tests: `mbcd_selftest`, `slice_test`, `emit_test`, `mailard_test`,
@@ -344,7 +344,7 @@ stale library.
 
 ## 12. Dictionary warm start
 
-`mj_new()` loads `mochijit-<arch>.mbcd` from the cache dir when the file
+`mj_new()` loads `MochiJitty-<arch>.mbcd` from the cache dir when the file
 exists, and every successful `mj_compile_slice()` rewrites the dictionary
 (best effort). Measured on the 1M-loop block: cold startup 350 ms (slice +
 C compile + link), warm startup 15 ms (open dictionary, extract DLL, load).

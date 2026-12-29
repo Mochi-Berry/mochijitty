@@ -705,7 +705,20 @@ MjBlock *mj_compile_slice(MjEngine *e, const char *src, const char *name,
     b->fn_hash = fn_hash;
     b->block_id = block_id;
     b->tier = (uint8_t)tier;
-    b->kind = MBCD_KIND_DLL;
+    b->kind =
+#if defined(_WIN32)
+        MBCD_KIND_DLL;
+#elif defined(__APPLE__)
+        MBCD_KIND_DYLIB;
+#else
+        MBCD_KIND_SO;
+#endif
+    /* Record the ISA requirement actually emitted: external policies ask
+     * for AVX2 only when this host has it (mj_emit_c99 drops the flag
+     * otherwise), so a shared dictionary can refuse AVX2 payloads on a
+     * CPU without AVX2 instead of crashing. */
+    b->cpu_features = (mj_host_cpu_flags() & 1) ? MBCD_F_AVX2 : 0;
+    b->flags = (uint16_t)b->cpu_features;
     b->entry = entry;
     snprintf(b->symbol, sizeof b->symbol, "mj_entry");
     snprintf(b->artifact, sizeof b->artifact, "%s", dll_path);
@@ -718,14 +731,25 @@ MjBlock *mj_compile_slice(MjEngine *e, const char *src, const char *name,
                      "{\"name\":\"%s\",\"block\":%d,\"tier\":%d,"
                      "\"tier_name\":\"%s\",\"policy\":\"%s\",\"opt\":\"%s\","
                      "\"storage\":\"%s\",\"persist\":%s,"
-                     "\"arch\":\"%s\","
+                     "\"arch\":\"%s\",\"os\":\"%s\",\"abi\":\"%s\","
+                     "\"schema\":%llu,"
                      "\"entry\":\"mj_entry\",\"cc\":\"%s\",\"fields\":\"",
                      name ? name : "<anon>", block_id, (int)tier,
                      mj_tier_name((int)tier), pol->name ? pol->name : "default",
                      pol->opt ? pol->opt : "-O3",
                      persist ? "external" : "internal",
                      persist ? "true" : "false",
-                     mj_arch_name(mj_engine_arch(e)), mj_cc_base());
+                     mj_arch_name(mj_engine_arch(e)),
+#if defined(_WIN32)
+                     "windows", "mingw",
+#elif defined(__APPLE__)
+                     "darwin", "posix-cc",
+#elif defined(__linux__)
+                     "linux", "posix-cc",
+#else
+                     "posix", "posix-cc",
+#endif
+                     (unsigned long long)MJ_DICT_SCHEMA_ID, mj_cc_base());
     if (w > 0) mo = (size_t)w;
     for (int i = 0; i < nf && mo < sizeof b->meta; i++) {
         w = snprintf(b->meta + mo, sizeof b->meta - mo, "%s%s", i ? "," : "",

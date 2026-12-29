@@ -140,7 +140,7 @@ int main(void)
           "dictionary exported");
     char path[MJ_PATH_MAX];
     CHECK(mj_cache_path(e, mj_engine_arch(e), path, sizeof path) == MJ_OK,
-          "dictionary path is mochijit-<arch>.mbcd");
+          "dictionary path is MochiJitty-<arch>.mbcd");
     printf("dictionary: %s\n", path);
     mj_block_free(b);
     mj_free(e);

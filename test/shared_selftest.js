@@ -15,15 +15,15 @@ import { join } from "node:path";
 import { bakeShared } from "../script/index.js";
 import { MbcdReader } from "../script/mbcd.js";
 
-const clang = process.env.MJ_CLANG || "E:/bfkrt/LLVM-12-win64/bin/clang.exe";
+const clang = process.env.MJ_CLANG || (process.platform === "win32" ? "E:/bfkrt/LLVM-12-win64/bin/clang.exe" : "clang");
 
 const dir = mkdtempSync(join(tmpdir(), "mj-shared-"));
 try {
   const src = join(dir, "loop.js");
   writeFileSync(src, "(function(n){var s=0;for(var i=1;i<=n;i++){s+=i;}return s;})");
-  const out = join(dir, "mochijit-shared.mbcd");
+  const out = join(dir, "MochiJitty-x86_64.mbcd");
 
-  const r = bakeShared({ src, blocks: [1], tier: 3, out, workDir: join(dir, "work") });
+  const r = bakeShared({ src, blocks: [1], tier: 6, out, workDir: join(dir, "work") });
   const expectedKind = process.platform === "win32" ? 1 : process.platform === "darwin" ? 3 : 2;
   assert.deepEqual(r.kinds, [expectedKind]);
   console.log("PASS shared bake wrote " + out);
@@ -46,12 +46,12 @@ try {
   assert.ok(isPe || isElf || isMachO, "payload is a real shared library image");
   console.log("PASS payload is " + (isPe ? "PE" : isElf ? "ELF" : "Mach-O"));
 
-  if (!existsSync(clang)) {
+  if (clang.includes("/") && !existsSync(clang)) {
     console.log("cross shared bake skipped: clang not found");
   } else {
     /* same slice for aarch64: an ELF AArch64 shared object, kind SO */
-    const xout = join(dir, "mochijit-aarch64-shared.mbcd");
-    const xr = bakeShared({ src, blocks: [1], tier: 3, arch: "aarch64",
+    const xout = join(dir, "MochiJitty-aarch64.mbcd");
+    const xr = bakeShared({ src, blocks: [1], tier: 6, arch: "aarch64",
                             target: "aarch64-linux-gnu", cc: clang, out: xout,
                             workDir: join(dir, "work-arm") });
     assert.deepEqual(xr.kinds, [2]);

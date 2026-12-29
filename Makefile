@@ -69,7 +69,7 @@ bin:
 bin/mochijitty_native$(EXE): src/mj_cli.c $(CORE_OBJ) | bin
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(MAILARD_INC) $^ $(MAILARD_LINK) $(LDFLAGS) $(LDLIBS) -o $@
 
-test: bin/mbcd_selftest$(EXE) bin/slice_test$(EXE) bin/emit_test$(EXE) bin/cache_test$(EXE) \
+test: bin/mbcd_selftest$(EXE) bin/slice_test$(EXE) bin/emit_test$(EXE) bin/cache_test$(EXE) bin/share_test$(EXE) \
       $(MAILARD_TEST) bin/raw_test$(EXE) bin/ptr_test$(EXE) \
       bin/tier_test$(EXE) bin/storage_test$(EXE) bin/tier0_test$(EXE) \
       bin/llvm_selftest$(EXE) bin/mochijitty_native$(EXE)
@@ -89,9 +89,9 @@ test: bin/mbcd_selftest$(EXE) bin/slice_test$(EXE) bin/emit_test$(EXE) bin/cache
 	@command -v node >/dev/null 2>&1 && node test/shared_selftest.js || echo "node not found: shared tests skipped"
 
 # Hot test: a dictionary baked by mochibake (JS) consumed by the C engine.
-hot-test: bin/cache_test$(EXE)
-	node script/cli.js bake --src test/hot_loop.js --tier 3 --block 1 --shared --out bin/mochijit-x86_64.mbcd
-	./bin/cache_test$(EXE) bin/mochijit-x86_64.mbcd
+hot-test: bin/cache_test$(EXE) bin/share_test$(EXE)
+	node script/cli.js bake --src test/hot_loop.js --tier 3 --block 1 --shared --out bin/MochiJitty-x86_64.mbcd
+	./bin/cache_test$(EXE) bin/MochiJitty-x86_64.mbcd
 
 bench: bin/bench_1m$(EXE)
 	./bin/bench_1m$(EXE)
@@ -127,6 +127,9 @@ bin/ptr_test$(EXE): test/ptr_test.c $(CORE_OBJ) | bin
 bin/cache_test$(EXE): test/cache_test.c $(CORE_OBJ) | bin
 	$(CC) $(CFLAGS) $(CPPFLAGS) -Isrc $(MAILARD_INC) $^ $(MAILARD_LINK) $(LDFLAGS) $(LDLIBS) -o $@
 
+bin/share_test$(EXE): test/share_test.c $(CORE_OBJ) | bin
+	$(CC) $(CFLAGS) $(CPPFLAGS) -Isrc $(MAILARD_INC) $^ $(MAILARD_LINK) $(LDFLAGS) $(LDLIBS) -o $@
+
 # The tier table must be behaviour: distinct policies, gaps rejected.
 bin/tier_test$(EXE): test/tier_test.c $(CORE_OBJ) | bin
 	$(CC) $(CFLAGS) $(CPPFLAGS) -Isrc $(MAILARD_INC) $^ $(MAILARD_LINK) $(LDFLAGS) $(LDLIBS) -o $@
@@ -152,4 +155,4 @@ bin/bench_1m$(EXE): test/bench_1m.c $(CORE_OBJ) | bin
 	$(CC) $(CFLAGS) $(CPPFLAGS) -Isrc $(MAILARD_INC) $^ $(MAILARD_LINK) $(LDFLAGS) $(LDLIBS) -o $@
 
 clean:
-	rm -f src/*.o bin/*.a bin/*$(EXE) bin/*.dll bin/*.so bin/*.dylib bin/*.mbcd mj-*.dll mj-*.so mj-*.dylib mochijit-*.mbcd
+	rm -f src/*.o bin/*.a bin/*$(EXE) bin/*.dll bin/*.so bin/*.dylib bin/*.mbcd mj-*.dll mj-*.so mj-*.dylib MochiJitty-*.mbcd

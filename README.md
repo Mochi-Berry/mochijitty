@@ -40,11 +40,14 @@ Requires MinGW gcc (Windows) or any C99 compiler with `dlopen`/`LoadLibrary`.
 ## One-shot slice compile
 
 ```sh
-# compile only block 1 (a loop body) at tier 3, store it in the dictionary
-./bin/mochijitty bake --src sum.js --block 1 --tier 3 --out mochijit-x86_64.mbcd
+# compile only block 1 (a loop body) at tier 3; --out defaults to the
+# canonical per-arch dictionary name for the host/target arch
+node script/cli.js bake --src sum.js --block 1 --tier 3 --shared
+# -> ./MochiJitty-x86_64.mbcd   (aarch64/riscv64/arm for cross targets)
 
-# load one block back - no recompilation
-./bin/mochijitty slice --mbcd mochijit-x86_64.mbcd --fn sum --block 1 --tier 3
+# load one block back - no recompilation (CLI tiers are human 2..5;
+# stored .mbcd tier values are 4, 6, 8, 10)
+node script/cli.js slice --mbcd MochiJitty-x86_64.mbcd --fn <fnHash> --block 1 --tier 3
 ```
 
 The JS face is the same API: `import { compileSlice, exportCache } from 'mochijitty'`.
@@ -65,5 +68,13 @@ MJ_CC=E:/mochicc/mcc.exe ./bin/mochijitty_native bench --src app.js --block 1 --
 
 `libmochiberry` keeps the interpreter and the Tier 0/1 bootstrap emitter
 (`mbjs-turboj`); `mochijitty` owns tier policy, slicing, codegen dispatch,
-loading and the persistent dictionary. The `.mbcd` files are arch-specific:
-`mochijit-x86_64.mbcd`, `mochijit-aarch64.mbcd`, ...
+loading and the persistent dictionary. The `.mbcd` files are arch-specific
+and shareable as dynamic-library dictionaries:
+`MochiJitty-x86_64.mbcd`, `MochiJitty-aarch64.mbcd`,
+`MochiJitty-riscv64.mbcd`, `MochiJitty-arm.mbcd`. Copy one to another
+machine/process with the same arch+OS and tier 2-5 slices load without
+recompiling; the loader validates schema (4), arch, payload kind/OS,
+compiler ABI and CPU features (e.g. AVX2) before executing anything, and
+rejects corrupt (CRC) or wrong-arch files. Legacy `mochijit-<arch>.mbcd`
+files are still read as a warm-start fallback; new exports always use the
+canonical `MochiJitty-<arch>.mbcd` name.

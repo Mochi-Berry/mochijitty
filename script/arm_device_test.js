@@ -44,8 +44,8 @@ try {
   /* Not a reducible sum: s*31+i keeps the loop real, so the timing measures
    * the loop instead of clang's closed form. */
   writeFileSync(src, "(function(n){var s=0;for(var i=1;i<=n;i++){s=s*31+i;}return s;})");
-  const mbcd = join(dir, "mochijit-aarch64.mbcd");
-  crossBake({ src, blocks: [1], tier: 3, arch: "aarch64",
+  const mbcd = join(dir, "MochiJitty-aarch64.mbcd");
+  crossBake({ src, blocks: [1], tier: 6, arch: "aarch64",
               target: "aarch64-linux-gnu", cc: CLANG, objcopy: OBJCOPY, out: mbcd });
   console.log("PASS cross-baked aarch64 block");
 

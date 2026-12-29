@@ -102,7 +102,7 @@ typedef enum MjStatus {
 } MjStatus;
 
 typedef struct MjOptions {
-    const char *cache_dir;  /* where mochijit-<arch>.mbcd lives; NULL = MJ_CACHE_DIR or OS cache dir */
+    const char *cache_dir;  /* where MochiJitty-<arch>.mbcd lives; NULL = MJ_CACHE_DIR or OS cache dir */
     const char *cc;         /* C compiler for the C99 path; NULL = "gcc"     */
     const char *cc_flags;   /* NULL = "-O3 -mavx2 -shared -fPIC"              */
     int jobs;               /* parallel compile slots; 0 = 1                 */
@@ -153,11 +153,11 @@ void mj_tier0_select(int slot);
 void mj_block_free(MjBlock *b);
 
 /* ---- .mbcd cache ---- */
-/* File name for an arch: "mochijit-x86_64.mbcd" etc. */
+/* File name for an arch: "MochiJitty-x86_64.mbcd" etc. */
 const char *mj_arch_name(int arch);
 int mj_cache_path(MjEngine *e, int arch, char *out, size_t out_sz);
 
-/* Persist every loaded block into cache_dir/mochijit-<arch>.mbcd. */
+/* Persist every loaded block into cache_dir/MochiJitty-<arch>.mbcd. */
 int mj_cache_export(MjEngine *e, int arch, char *err, size_t errsz);
 
 /* Load all usable entries from one .mbcd into the in-memory table. */

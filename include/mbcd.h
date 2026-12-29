@@ -5,7 +5,7 @@
  * (raw machine code, or a DLL/SO/DYLIB payload) keyed by
  * (fn_hash, block_id, tier). One file per target arch:
  *
- *   mochijit-x86_64.mbcd   mochijit-aarch64.mbcd   mochijit-riscv64.mbcd
+ *   MochiJitty-x86_64.mbcd   MochiJitty-aarch64.mbcd   MochiJitty-riscv64.mbcd
  *
  * Slicing contract: mbcd_slice() resolves ONE block by key and never touches
  * the other entries' payloads. Compiling block 7 of loop 3 at tier 2 must not

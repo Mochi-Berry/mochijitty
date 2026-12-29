@@ -3,7 +3,7 @@
  *
  * Slices one loop block with the native compiler, compiles the C99 slice with
  * clang for aarch64-linux-gnu and stores the .text as a RAW payload in
- * mochijit-aarch64.mbcd. Verifies the dictionary and that the payload is real
+ * MochiJitty-aarch64.mbcd. Verifies the dictionary and that the payload is real
  * AArch64 code. Skips (exit 0) when clang/objcopy are not installed.
  *
  * Override tool paths with MJ_CLANG / MJ_OBJCOPY.
@@ -15,9 +15,9 @@ import { join } from "node:path";
 import { crossBake } from "../script/index.js";
 import { MbcdReader } from "../script/mbcd.js";
 
-const clang = process.env.MJ_CLANG || "E:/bfkrt/LLVM-12-win64/bin/clang.exe";
-const objcopy = process.env.MJ_OBJCOPY || "E:/bfkrt/LLVM-12-win64/bin/llvm-objcopy.exe";
-if (!existsSync(clang) || !existsSync(objcopy)) {
+const clang = process.env.MJ_CLANG || (process.platform === "win32" ? "E:/bfkrt/LLVM-12-win64/bin/clang.exe" : "clang");
+const objcopy = process.env.MJ_OBJCOPY || (process.platform === "win32" ? "E:/bfkrt/LLVM-12-win64/bin/llvm-objcopy.exe" : undefined);
+if ((clang.includes("/") && !existsSync(clang)) || (objcopy && objcopy.includes("/") && !existsSync(objcopy))) {
   console.log("cross tests skipped: clang/objcopy not found");
   process.exit(0);
 }
@@ -26,10 +26,10 @@ const dir = mkdtempSync(join(tmpdir(), "mj-cross-"));
 try {
   const src = join(dir, "loop.js");
   writeFileSync(src, "(function(n){var s=0;for(var i=1;i<=n;i++){s+=i;}return s;})");
-  const out = join(dir, "mochijit-aarch64.mbcd");
+  const out = join(dir, "MochiJitty-aarch64.mbcd");
 
   const r = crossBake({
-    src, blocks: [1], tier: 3, arch: "aarch64", target: "aarch64-linux-gnu",
+    src, blocks: [1], tier: 6, arch: "aarch64", target: "aarch64-linux-gnu",
     cc: clang, objcopy, out,
   });
   assert.equal(r.arch, "aarch64");

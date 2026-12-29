@@ -12,6 +12,7 @@
  */
 #include "mj_platform.h"
 #include "mj_internal.h"
+#include "mj_emit.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -57,7 +58,7 @@ const char *mj_arch_name(int arch)
     }
 }
 
-static int mj_host_arch(void)
+static int mj_cache_host_arch(void)
 {
 #if defined(__aarch64__) || defined(_M_ARM64)
     return MBCD_ARCH_AARCH64;
@@ -72,7 +73,7 @@ static int mj_host_arch(void)
 
 int mj_engine_arch(MjEngine *e)
 {
-    return e->arch ? e->arch : mj_host_arch();
+    return e->arch ? e->arch : mj_cache_host_arch();
 }
 
 MjEngine *mj_new(const MjOptions *opts)
@@ -84,14 +85,23 @@ MjEngine *mj_new(const MjOptions *opts)
     if (!e->opt.cc) e->opt.cc = mj_cc_default();
     if (!e->opt.cache_dir) e->opt.cache_dir = mj_default_cache_dir();
     snprintf(e->cache_dir, sizeof e->cache_dir, "%s", e->opt.cache_dir);
-    e->arch = e->opt.arch ? e->opt.arch : mj_host_arch();
-    {   /* warm start: reuse the per-arch dictionary when it exists */
+    e->arch = e->opt.arch ? e->opt.arch : mj_cache_host_arch();
+    {   /* Warm start from MochiJitty-<arch>.mbcd. The pre-rename
+         * mochijit-<arch>.mbcd name is read only as a legacy fallback;
+         * every new export uses the canonical per-arch name. */
         char path[MJ_PATH_MAX];
         FILE *f;
         if (mj_cache_path(e, e->arch, path, sizeof path) == MJ_OK &&
             (f = fopen(path, "rb")) != NULL) {
             fclose(f);
             mj_cache_load(e, path, NULL, 0);
+        } else {
+            snprintf(path, sizeof path, "%s/mochijit-%s.mbcd",
+                     e->cache_dir, mj_arch_name(e->arch));
+            if ((f = fopen(path, "rb")) != NULL) {
+                fclose(f);
+                mj_cache_load(e, path, NULL, 0);
+            }
         }
     }
     return e;
@@ -115,7 +125,7 @@ int mj_cache_path(MjEngine *e, int arch, char *out, size_t out_sz)
 {
     if (!e || !out) return MJ_ERR;
     int a = arch ? arch : mj_engine_arch(e);
-    int n = snprintf(out, out_sz, "%s/mochijit-%s.mbcd", e->cache_dir,
+    int n = snprintf(out, out_sz, "%s/MochiJitty-%s.mbcd", e->cache_dir,
                      mj_arch_name(a));
     return (n > 0 && (size_t)n < out_sz) ? MJ_OK : MJ_ERR;
 }
@@ -261,6 +271,80 @@ static int mj_extract_payload(const Mbcd *m, const MbcdEntry *ent,
     return wrote == code_len ? MJ_OK : MJ_ERR;
 }
 
+
+static const char *mj_host_os(void)
+{
+#if defined(_WIN32)
+    return "windows";
+#elif defined(__APPLE__)
+    return "darwin";
+#elif defined(__linux__)
+    return "linux";
+#else
+    return "posix";
+#endif
+}
+static int mj_host_kind(void)
+{
+#if defined(_WIN32)
+    return MBCD_KIND_DLL;
+#elif defined(__APPLE__)
+    return MBCD_KIND_DYLIB;
+#else
+    return MBCD_KIND_SO;
+#endif
+}
+/* Compiler identity matters only through the ABI it emitted. cc/gcc/clang
+ * (and tcc on POSIX) produce interchangeable ELF/Mach-O payloads; on
+ * Windows the mingw family is interchangeable but MSVC is not. */
+static const char *mj_cc_abi(const char *cc)
+{
+    if (!cc || !*cc) return "";
+    if (strstr(cc, "cl.exe") || strcmp(cc, "cl") == 0 ||
+        strstr(cc, "msvc")) return "msvc";
+#if defined(_WIN32)
+    return "mingw";
+#else
+    return "posix-cc";
+#endif
+}
+static int mj_entry_compatible(MjEngine *e, const MbcdEntry *ent,
+                               const char *meta, char *why, size_t whysz)
+{
+    char v[128] = {0};
+    if (ent->kind != mj_host_kind()) {
+        snprintf(why, whysz, "payload kind %u is not for %s", ent->kind,
+                 mj_host_os());
+        return 0;
+    }
+    if ((ent->cpu_features & ~(uint32_t)mj_host_cpu_flags()) != 0) {
+        snprintf(why, whysz, "cpu features 0x%x not on this host",
+                 ent->cpu_features);
+        return 0;
+    }
+    if (mj_meta_str(meta, "arch", v, sizeof v) == MJ_OK && v[0] &&
+        strcmp(v, mj_arch_name(mj_engine_arch(e))) != 0) {
+        snprintf(why, whysz, "meta arch %s mismatch", v); return 0;
+    }
+    if (mj_meta_str(meta, "os", v, sizeof v) == MJ_OK && v[0] &&
+        strcmp(v, mj_host_os()) != 0 &&
+        !(strcmp(v, "posix") == 0 && strcmp(mj_host_os(), "linux") == 0)) {
+        snprintf(why, whysz, "meta os %s mismatch", v); return 0;
+    }
+    if (mj_meta_str(meta, "abi", v, sizeof v) == MJ_OK && v[0]) {
+        const char *want = mj_cc_abi(mj_cc_default());
+        if (strcmp(v, want) != 0) {
+            snprintf(why, whysz, "compiler abi %s mismatch (want %s)", v, want);
+            return 0;
+        }
+    } else if (mj_meta_str(meta, "cc", v, sizeof v) == MJ_OK && v[0]) {
+        if (strcmp(mj_cc_abi(v), mj_cc_abi(mj_cc_default())) != 0) {
+            snprintf(why, whysz, "compiler %s abi mismatch", v); return 0;
+        }
+    }
+    return 1;
+}
+
 static int mj_cache_load_cb(const MbcdEntry *ent, void *ud)
 {
     MjLoadCtx *ctx = (MjLoadCtx *)ud;
@@ -282,10 +366,12 @@ static int mj_cache_load_cb(const MbcdEntry *ent, void *ud)
                  (unsigned long long)ent->fn_hash, ent->block_id, ent->tier);
         return 0;
     }
-    {   /* a dictionary entry is only valid for the compiler that baked it */
-        char cc[128] = { 0 };
-        if (mj_meta_str(b->meta, "cc", cc, sizeof cc) == MJ_OK && cc[0] &&
-            !strstr(mj_cc_default(), cc)) {
+    {
+        char why[160] = {0};
+        if (!mj_entry_compatible(e, ent, b->meta, why, sizeof why)) {
+            snprintf(ctx->err, sizeof ctx->err, "skip %016llx/%u/t%u: %s",
+                     (unsigned long long)ent->fn_hash, ent->block_id,
+                     ent->tier, why);
             remove(b->artifact);
             return 0;
         }
@@ -353,6 +439,13 @@ int mj_cache_export(MjEngine *e, int arch, char *err, size_t errsz)
 {
     if (err && errsz) err[0] = 0;
     if (!e) return MJ_ERR;
+    if (arch && arch != mj_engine_arch(e)) {
+        if (err && errsz)
+            snprintf(err, errsz,
+                     "refusing to export host payloads as %s dictionary",
+                     mj_arch_name(arch));
+        return MJ_ERR;
+    }
     char path[MJ_PATH_MAX];
     if (mj_cache_path(e, arch, path, sizeof path) != MJ_OK) return MJ_ERR;
     mj_mkdir_p_impl(e->cache_dir);

@@ -2,7 +2,7 @@
  * storage_test.c - internal vs external tier storage (.mbcd).
  *
  * Internal tiers (0 MochiLLI, 1 VectorJet1, 1.5 LLVM) must live only in RAM:
- * compiling one must not create a dictionary entry or a mochijit-*.mbcd file.
+ * compiling one must not create a dictionary entry or a MochiJitty-*.mbcd file.
  * External tiers (2 VectorJet2, 3 VectorJet3, 4 MochiTurboJ, 5 TurboJet,
  * 6 MochiTurboJ-PGO) must be persisted into the per-arch .mbcd dictionary
  * and be visible through mj_cache_lookup().
@@ -56,7 +56,7 @@ int main(void)
     snprintf(dir, sizeof dir, "%s/mj_storage_test",
              (root && *root) ? root : ".");
     mkdir_one(dir);
-    snprintf(mbcd, sizeof mbcd, "%s/mochijit-x86_64.mbcd", dir);
+    snprintf(mbcd, sizeof mbcd, "%s/MochiJitty-x86_64.mbcd", dir);
     remove(mbcd);
 
     memset(&opt, 0, sizeof opt);
