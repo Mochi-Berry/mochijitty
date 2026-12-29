@@ -89,7 +89,7 @@ struct MBJSTurboProgram {
     void *mem;                 /* executable mapping (raw + trampoline)  */
     size_t mem_size;
     void *raw;                 /* native function                        */
-    void *shim;                /* loads r11 = &stack_floor for raw       */
+    void *shim;                /* loads r11 = stack_floor, r10 = sentinel */
     void *entry;               /* MBJSJitFn-compatible trampoline        */
     int nparams;
     char *source;
@@ -99,8 +99,9 @@ struct MBJSTurboProgram {
     unsigned long *deopt_stat;
     unsigned long *interp_stat;
     /* Lowest rsp a native self-recursive chain may reach; armed by the C
-     * caller before every top-level invocation. The entry shim loads its
-     * address into r11, which generated code never clobbers. */
+     * caller before every top-level invocation. The entry shim loads the
+     * value into r11 (and the deopt sentinel into r10); generated code
+     * never clobbers either register. */
     uint64_t stack_floor;
     unsigned long local_calls;
     unsigned long local_deopts;
@@ -293,6 +294,15 @@ typedef struct TJComp {
 
     int lret;
     int ldeopt;
+
+    /* Last setcc/movzx pair emitted for a condition compare, so an
+     * immediately following test+jcc consumer can fuse into a direct
+     * conditional jump on the compare flags (fib's n<2 test). Valid
+     * only while it is still the code tail and no label lands on or
+     * after it; tj_label_define invalidates. */
+    size_t last_setcc_pos;
+    size_t last_setcc_end;
+    unsigned last_setcc_cc;
 } TJComp;
 
 static int tj_fail(TJComp *c, const char *msg)
@@ -483,6 +493,8 @@ static void tj_label_define(TJComp *c, int id)
     if (id < 0 || id >= c->nlabels)
         return;
     tj_flush_push(&c->code);
+    if (c->code.len >= c->last_setcc_pos)
+        c->last_setcc_cc = 0; /* a jump may land here: no truncation */
     c->labels[id] = c->code.len;
     for (i = 0; i < c->nfix; i++) {
         if (c->fixes[i].label == id) {
@@ -805,6 +817,8 @@ static void tj_cmp_rcx_imm8(TJComp *c, unsigned v)
 
 static void tj_setcc_al(TJComp *c, unsigned cc)
 {
+    c->last_setcc_pos = c->code.len;
+    c->last_setcc_cc = cc;
     tj_emit8(&c->code, 0x0F);
     tj_emit8(&c->code, cc);
     tj_emit8(&c->code, 0xC0);
@@ -812,6 +826,39 @@ static void tj_setcc_al(TJComp *c, unsigned cc)
     tj_emit8(&c->code, 0x0F);
     tj_emit8(&c->code, 0xB6);
     tj_emit8(&c->code, 0xC0); /* movzx rax, al */
+    c->last_setcc_end = c->code.len;
+}
+
+/* Jump to id when the just-evaluated condition value in rax is false
+ * (or true). If the value came straight from a compare setcc at the
+ * code tail, drop the setcc/movzx and branch on the compare flags
+ * directly; otherwise test rax as before. */
+static void tj_emit_cond_jump(TJComp *c, int jump_when_true, int id)
+{
+    static const struct { unsigned setcc, jcc_true, jcc_false; } map[] = {
+        { 0x94, 0x84, 0x85 }, /* sete  -> je / jne */
+        { 0x95, 0x85, 0x84 }, /* setne -> jne / je */
+        { 0x9C, 0x8C, 0x8D }, /* setl  -> jl / jge */
+        { 0x9D, 0x8D, 0x8C }, /* setge -> jge / jl */
+        { 0x9E, 0x8E, 0x8F }, /* setle -> jle / jg */
+        { 0x9F, 0x8F, 0x8E }, /* setg  -> jg / jle */
+    };
+    size_t i;
+    if (c->last_setcc_cc && c->code.len == c->last_setcc_end &&
+        !c->code.pending_push) {
+        for (i = 0; i < sizeof(map) / sizeof(map[0]); i++) {
+            if (map[i].setcc == c->last_setcc_cc) {
+                c->code.len = c->last_setcc_pos;
+                c->last_setcc_cc = 0;
+                tj_emit_jcc_label(c, jump_when_true ? map[i].jcc_true
+                                                    : map[i].jcc_false,
+                                  id);
+                return;
+            }
+        }
+    }
+    tj_test_rax_rax(c);
+    tj_emit_jcc_label(c, jump_when_true ? 0x85 : 0x84, id);
 }
 
 static void tj_add_rax_imm8(TJComp *c, unsigned v)
@@ -1231,13 +1278,16 @@ static void tj_emit_call_self(TJComp *c)
     int pad = (c->depth & 1) != 0;
     size_t pos;
 
-    /* Native recursion guard: r11 is loaded with &prog->stack_floor by the
-     * entry shim and preserved across recursive calls. If rsp fell below the
-     * floor, bail out before the recursive call; the sentinel propagates
-     * back to the interpreter, which enforces RangeError. */
-    tj_emit8(&c->code, 0x49);
-    tj_emit8(&c->code, 0x3B);
-    tj_emit8(&c->code, 0x23); /* cmp rsp, [r11] */
+    /* Native recursion guard: r11 holds prog->stack_floor itself (loaded
+     * by the entry shim on every top-level entry, after tj_arm_stack) and
+     * r10 holds the deopt sentinel; generated code never clobbers either,
+     * so both survive recursive calls. Register compares keep the guard
+     * off memory: no [r11] load and no movabs per call. If rsp fell below
+     * the floor, bail out before the recursive call; the sentinel
+     * propagates back to the interpreter, which enforces RangeError. */
+    tj_emit8(&c->code, 0x4C);
+    tj_emit8(&c->code, 0x39);
+    tj_emit8(&c->code, 0xDC); /* cmp rsp, r11 */
     tj_emit_jcc_label(c, 0x82, c->ldeopt); /* jb deopt */
 
     if (pad)
@@ -1326,8 +1376,9 @@ static int tj_parse_call(TJComp *c)
         return 0;
     /* A deopt inside a recursive call must bail out of the whole expression
      * tree instead of turning the sentinel into an integer. */
-    tj_mov_rdx_imm64(c, TJ_DEOPT_CONST);
-    tj_cmp_rax_rdx(c);
+    tj_emit8(&c->code, 0x4C);
+    tj_emit8(&c->code, 0x39);
+    tj_emit8(&c->code, 0xD0); /* cmp rax, r10 (deopt sentinel) */
     tj_emit_jcc_label(c, 0x84, c->ldeopt); /* je deopt */
     tj_push_rax(c);
     c->depth++;
@@ -1989,12 +2040,11 @@ static int tj_parse_and(TJComp *c)
         /* stack: lhs */
         tj_pop_rax(c);
         c->depth--;
-        tj_test_rax_rax(c);
         lfalse = tj_label_new(c);
         lend = tj_label_new(c);
         if (lfalse < 0 || lend < 0)
             return 0;
-        tj_emit_jcc_label(c, 0x84, lfalse);
+        tj_emit_cond_jump(c, 0, lfalse);
         if (!tj_parse_bitor(c))
             return 0;
         tj_pop_rax(c);
@@ -2020,12 +2070,11 @@ static int tj_parse_or(TJComp *c)
         tj_accept(c, "||");
         tj_pop_rax(c);
         c->depth--;
-        tj_test_rax_rax(c);
         ltrue = tj_label_new(c);
         lend = tj_label_new(c);
         if (ltrue < 0 || lend < 0)
             return 0;
-        tj_emit_jcc_label(c, 0x85, ltrue);
+        tj_emit_cond_jump(c, 1, ltrue);
         if (!tj_parse_and(c))
             return 0;
         tj_pop_rax(c);
@@ -2105,12 +2154,11 @@ static int tj_parse_ternary(TJComp *c)
 
         tj_pop_rax(c);
         c->depth = base;
-        tj_test_rax_rax(c);
         lfalse = tj_label_new(c);
         lend = tj_label_new(c);
         if (lfalse < 0 || lend < 0)
             return 0;
-        tj_emit_jcc_label(c, 0x84, lfalse);
+        tj_emit_cond_jump(c, 0, lfalse);
 
         if (!tj_parse_assign(c))
             return 0;
@@ -2348,12 +2396,11 @@ static int tj_stmt(TJComp *c)
             return tj_fail(c, "inconsistent if condition");
         tj_pop_rax(c);
         c->depth = base;
-        tj_test_rax_rax(c);
         lelse = tj_label_new(c);
         lend = tj_label_new(c);
         if (lelse < 0 || lend < 0)
             return 0;
-        tj_emit_jcc_label(c, 0x84, lelse);
+        tj_emit_cond_jump(c, 0, lelse);
         if (!tj_stmt(c))
             return 0;
         if (tj_tok(c, "else")) {
@@ -2391,8 +2438,7 @@ static int tj_stmt(TJComp *c)
             return tj_fail(c, "inconsistent while condition");
         tj_pop_rax(c);
         c->depth = base;
-        tj_test_rax_rax(c);
-        tj_emit_jcc_label(c, 0x84, lend);
+        tj_emit_cond_jump(c, 0, lend);
         if (!tj_stmt(c))
             return 0;
         c->nloops--;
@@ -2433,8 +2479,7 @@ static int tj_stmt(TJComp *c)
             return tj_fail(c, "inconsistent do-while condition");
         tj_pop_rax(c);
         c->depth = base;
-        tj_test_rax_rax(c);
-        tj_emit_jcc_label(c, 0x85, lstart); /* jnz: repeat while true */
+        tj_emit_cond_jump(c, 1, lstart); /* repeat while true */
         tj_accept(c, ";");
         tj_label_define(c, lend);
         return 1;
@@ -2481,8 +2526,7 @@ static int tj_stmt(TJComp *c)
                 return tj_fail(c, "inconsistent for condition");
             tj_pop_rax(c);
             c->depth = base;
-            tj_test_rax_rax(c);
-            tj_emit_jcc_label(c, 0x84, lend);
+            tj_emit_cond_jump(c, 0, lend);
             if (!tj_accept(c, ";"))
                 return tj_fail(c, "expected ';' after for condition");
         }
@@ -2811,18 +2855,48 @@ static int tj_finalize(TJComp *c)
     tj_label_define(c, c->ldeopt);
     tj_mov_rax_imm64(c, TJ_DEOPT_CONST);
 
-    /* epilogue: restore rsp over the frame, pop the used saved registers,
-     * then the classic pop rbp / ret. */
+    /* Epilogue. When every local lives in a register (the fib shape:
+     * max_nlocals <= 4) there are no rbp-relative stack slots, so the
+     * rbp frame is dropped entirely: push rbp/mov rbp,rsp in the
+     * prologue are NOPed out below, the frame is just alignment padding
+     * (0 or 8 bytes, chosen so rsp is 16-byte aligned at call sites),
+     * and the epilogue is add rsp,frame / pop saved regs / ret. That
+     * removes three prologue instructions and the lea/pop rbp pair
+     * from every recursive call. With stack locals the classic
+     * rbp frame stays. */
     tj_label_define(c, c->lret);
     {
         int k = c->max_nlocals < TJ_NREG_LOCALS ? c->max_nlocals : TJ_NREG_LOCALS;
         int i, nstack, frame;
+        int no_rbp = c->max_nlocals <= TJ_NREG_LOCALS;
 
-        /* lea rsp, [rbp - 8*k] */
-        tj_emit8(&c->code, 0x48);
-        tj_emit8(&c->code, 0x8D);
-        tj_emit8(&c->code, 0x65);
-        tj_emit8(&c->code, (unsigned char)(-8 * k));
+        nstack = c->max_nlocals > TJ_NREG_LOCALS
+                     ? c->max_nlocals - TJ_NREG_LOCALS
+                     : 0;
+        if (no_rbp) {
+            /* entry rsp % 16 == 8; after k saved-reg pushes and the
+             * padding frame, rsp must be 16-byte aligned at calls */
+            frame = (k & 1) ? 0 : 8;
+        } else {
+            frame = (int)tj_align16((size_t)nstack * 8);
+            if ((frame & 8) != ((k * 8) & 8))
+                frame += 8;
+        }
+
+        if (no_rbp) {
+            if (frame) {
+                tj_emit8(&c->code, 0x48);
+                tj_emit8(&c->code, 0x83);
+                tj_emit8(&c->code, 0xC4);
+                tj_emit8(&c->code, (unsigned char)frame); /* add rsp, frame */
+            }
+        } else {
+            /* lea rsp, [rbp - 8*k] */
+            tj_emit8(&c->code, 0x48);
+            tj_emit8(&c->code, 0x8D);
+            tj_emit8(&c->code, 0x65);
+            tj_emit8(&c->code, (unsigned char)(-8 * k));
+        }
         for (i = k - 1; i >= 0; i--) {
             int reg = tj_reg_locals[i];
             if (reg >= 8) {
@@ -2832,7 +2906,8 @@ static int tj_finalize(TJComp *c)
                 tj_emit8(&c->code, 0x58 + reg);
             }
         }
-        tj_emit8(&c->code, 0x5D); /* pop rbp */
+        if (!no_rbp)
+            tj_emit8(&c->code, 0x5D); /* pop rbp */
         tj_emit8(&c->code, 0xC3); /* ret */
 
         if (c->code.oom)
@@ -2847,17 +2922,22 @@ static int tj_finalize(TJComp *c)
                 c->code.p[c->pro_push_pos[i] + 1] = 0x90;
             }
         }
-
-        /* Frame size: stack locals beyond the 4 register slots, padded so
-         * rsp stays 16-byte aligned at call sites on both ABIs. */
-        nstack = c->max_nlocals > TJ_NREG_LOCALS
-                     ? c->max_nlocals - TJ_NREG_LOCALS
-                     : 0;
-        frame = (int)tj_align16((size_t)nstack * 8);
-        if ((frame & 8) != ((k * 8) & 8))
-            frame += 8;
+        if (no_rbp) {
+            /* push rbp; mov rbp, rsp -> 4-byte NOP at offset 0 */
+            c->code.p[0] = 0x0F;
+            c->code.p[1] = 0x1F;
+            c->code.p[2] = 0x40;
+            c->code.p[3] = 0x00;
+        }
         c->frame_size = frame;
-        tj_patch32(&c->code, c->frame_patch, c->frame_size);
+        if (frame == 0) {
+            /* sub rsp, 0 -> 7-byte NOP */
+            unsigned char *q = c->code.p + c->frame_patch - 3;
+            q[0] = 0x0F; q[1] = 0x1F; q[2] = 0x80;
+            q[3] = 0; q[4] = 0; q[5] = 0; q[6] = 0;
+        } else {
+            tj_patch32(&c->code, c->frame_patch, c->frame_size);
+        }
     }
 
     /* Resolve all forward jumps. */
@@ -2996,7 +3076,7 @@ static MBJSTurboProgram *tj_compile_internal(const char *source, const char *nam
     }
 
     raw_size = tj_align16(c->code.len);
-    tramp_size = 96; /* 64-byte ABI trampoline + 32-byte entry shim */
+    tramp_size = 112; /* 64-byte ABI trampoline + 48-byte entry shim */
     total = raw_size + tramp_size;
     mem = (unsigned char *)tj_exec_alloc(total);
     if (mem == NULL) {
@@ -3058,16 +3138,24 @@ static MBJSTurboProgram *tj_compile_internal(const char *source, const char *nam
     }
     tj_emit_trampoline(c, (unsigned char *)prog->entry, prog);
     if (c->nselfcalls > 0) {
-        /* Entry shim: mov r11, &prog->stack_floor; mov rax, raw; jmp rax.
-         * It preserves all argument registers and tail-jumps to the body. */
+        /* Entry shim: mov r11, &prog->stack_floor; mov r11, [r11];
+         * mov r10, TJ_DEOPT_CONST; mov rax, raw; jmp rax. Loading the
+         * floor value (armed by tj_arm_stack before entry) and the
+         * sentinel into reserved registers keeps every recursive call
+         * guard a register compare. It preserves all argument registers
+         * and tail-jumps to the body. */
         unsigned char *q = mem + raw_size + 64;
         uint64_t floor_addr = (uint64_t)(uintptr_t)&prog->stack_floor;
         uint64_t raw_addr = (uint64_t)(uintptr_t)prog->raw;
+        uint64_t sentinel = (uint64_t)TJ_DEOPT_CONST;
         q[0] = 0x49; q[1] = 0xBB;
         memcpy(q + 2, &floor_addr, sizeof(floor_addr));
-        q[10] = 0x48; q[11] = 0xB8;
-        memcpy(q + 12, &raw_addr, sizeof(raw_addr));
-        q[20] = 0xFF; q[21] = 0xE0;
+        q[10] = 0x4D; q[11] = 0x8B; q[12] = 0x1B; /* mov r11, [r11] */
+        q[13] = 0x49; q[14] = 0xBA;
+        memcpy(q + 15, &sentinel, sizeof(sentinel));
+        q[23] = 0x48; q[24] = 0xB8;
+        memcpy(q + 25, &raw_addr, sizeof(raw_addr));
+        q[33] = 0xFF; q[34] = 0xE0;
         prog->shim = q;
     }
 
