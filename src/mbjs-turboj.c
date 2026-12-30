@@ -82,6 +82,9 @@
 #define TJ_MAX_LOOPS 64
 #define TJ_MAX_CASES 64
 #define TJ_MAX_PARAMS 4
+/* Deepest expression stack a deopt stub is generated for; deeper
+ * expressions reject to the interpreter instead of risking a bad frame. */
+#define TJ_MAX_DEOPT_DEPTH 64
 
 /* ------------------------------------------------------------------ */
 /* Program                                                             */
@@ -296,6 +299,12 @@ typedef struct TJComp {
 
     int lret;
     int ldeopt;
+    /* Per-depth deopt stubs (label per expression depth, -1 = none yet).
+     * A deopt can fire mid-expression with operand slots still pushed
+     * (e.g. the lhs of `s += i / 3`); the no-rbp epilogue assumes rsp is
+     * back at the frame base, so those jumps detour through a stub that
+     * drops the pushed slots first. Depth 0 jumps straight to ldeopt. */
+    int deopt_stub[TJ_MAX_DEOPT_DEPTH + 1];
     int lbody;      /* body entry, after parameters are stored */
     int ltail;      /* tail-loop cleanup (zero non-param locals) */
     int strict;     /* strict mode: proper tail calls apply */
@@ -512,11 +521,36 @@ static void tj_label_define(TJComp *c, int id)
     }
 }
 
+/* Resolve a jump target: deopts taken with operand slots still pushed
+ * (c->depth > 0) go to the stub for that depth, which restores rsp to
+ * the frame base before falling into the shared deopt epilogue. The
+ * pending lazy push is flushed by the jump emission itself, so the
+ * real pushed count at the jump equals c->depth. */
+static int tj_jump_target(TJComp *c, int id)
+{
+    int stub;
+    if (id != c->ldeopt || c->depth <= 0)
+        return id;
+    if (c->depth > TJ_MAX_DEOPT_DEPTH) {
+        tj_fail(c, "expression nested too deeply for deopt");
+        return id;
+    }
+    stub = c->deopt_stub[c->depth];
+    if (stub < 0) {
+        stub = tj_label_new(c);
+        if (stub < 0)
+            return id;
+        c->deopt_stub[c->depth] = stub;
+    }
+    return stub;
+}
+
 static void tj_emit_jmp_label(TJComp *c, int id)
 {
     size_t pos;
     if (id < 0)
         return;
+    id = tj_jump_target(c, id);
     tj_emit8(&c->code, 0xE9);
     pos = c->code.len;
     tj_emit32(&c->code, 0);
@@ -533,6 +567,7 @@ static void tj_emit_jcc_label(TJComp *c, unsigned cc, int id)
     size_t pos;
     if (id < 0)
         return;
+    id = tj_jump_target(c, id);
     tj_emit8(&c->code, 0x0F);
     tj_emit8(&c->code, cc);
     pos = c->code.len;
@@ -3104,6 +3139,34 @@ static int tj_finalize(TJComp *c)
         }
     }
 
+    /* Per-depth deopt stubs, after the epilogue ret so nothing falls
+     * into them: drop the operand slots that were pushed when the deopt
+     * fired, then join the shared deopt path with rsp at the frame base
+     * (the rbp-frame epilogue would reset rsp anyway; the no-rbp one
+     * cannot). Only deopt paths pay for this. */
+    {
+        int d;
+        c->depth = 0; /* stub jumps go straight to ldeopt */
+        for (d = 1; d <= TJ_MAX_DEOPT_DEPTH; d++) {
+            int bytes;
+            if (c->deopt_stub[d] < 0)
+                continue;
+            tj_label_define(c, c->deopt_stub[d]);
+            bytes = d * 8;
+            tj_emit8(&c->code, 0x48);
+            if (bytes <= 127) {
+                tj_emit8(&c->code, 0x83);
+                tj_emit8(&c->code, 0xC4);
+                tj_emit8(&c->code, (unsigned char)bytes); /* add rsp, bytes */
+            } else {
+                tj_emit8(&c->code, 0x81);
+                tj_emit8(&c->code, 0xC4);
+                tj_emit32(&c->code, (uint32_t)bytes);     /* add rsp, bytes */
+            }
+            tj_emit_jmp_label(c, c->ldeopt);
+        }
+    }
+
     /* Resolve all forward jumps. */
     for (i = 0; i < c->nfix; i++) {
         if (c->fixes[i].label >= 0)
@@ -3219,6 +3282,11 @@ static MBJSTurboProgram *tj_compile_internal(const char *source, const char *nam
     c->inline_ret = -1;
     c->resolve_global = resolve;
     c->resolve_opaque = resolve_opaque;
+    {
+        int d;
+        for (d = 0; d <= TJ_MAX_DEOPT_DEPTH; d++)
+            c->deopt_stub[d] = -1;
+    }
     c->lret = tj_label_new(c);
     c->ldeopt = tj_label_new(c);
     c->lbody = tj_label_new(c);
